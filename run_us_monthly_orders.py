@@ -36,6 +36,7 @@ config.N_PORTFOLIO ÷ config.ENTRY_TRANCHES(100÷4 = 25)종목까지만 냅니�
 """
 import json
 import logging
+import os
 import sys
 from datetime import date
 
@@ -79,6 +80,22 @@ def _resync_age(cap_info: dict) -> str:
     return f"{d} ({days}일 전){tail}"
 
 
+def _ordered_this_month(prof: dict, today: date | None = None) -> str:
+    """이 계좌 원장에 이번 달 주문이 있으면 그 날짜('YYYY-MM-DD'), 없으면 ''."""
+    t = pd.Timestamp(today or date.today())
+    try:
+        tl = portfolio.trade_log(table=prof["trades_table"], account=prof["key"])
+    except Exception:
+        return ""
+    if tl.empty:
+        return ""
+    if "메모" in tl.columns:          # 체결내역만으로 들어온 행은 주문서가 아님
+        tl = tl[~tl["메모"].astype(str).str.contains("원장밖", na=False)]
+    d = pd.to_datetime(tl["기준일"], errors="coerce")
+    d = d[(d.dt.year == t.year) & (d.dt.month == t.month)]
+    return f"{d.max():%Y-%m-%d}" if len(d) else ""
+
+
 def _prof(name: str | None = None) -> dict:
     portfolio.set_market(MARKET)
     return config.profile(name, market=MARKET)
@@ -95,6 +112,18 @@ def main(tranches: int = 1, profile: str | None = None) -> int:
     http_util.install_log_redaction()
 
     prof = _prof(profile)
+    done_day = _ordered_this_month(prof)
+    if done_day and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        # 예약 실행은 GitHub가 6~9시간씩 미루거나 아예 건너뛰기도 해서, 기다리다
+        # 손으로 먼저 돌리는 일이 생깁니다. 그 뒤 늦게 도착한 예약 실행이
+        # 한 번 더 돌면, 첫 주문서대로 '이미 샀다'고 바뀐 상태 위에서 주문서를
+        # 다시 만들어 덮어씁니다. 그래서 이번 달 주문서가 이미 있으면 예약
+        # 실행은 건너뜁니다. 손으로 돌리면 그대로 다시 만듭니다.
+        log.warning("%s 계좌는 이번 달 주문서(%s)가 이미 있어 예약 실행을 "
+                    "건너뜁니다 — 다시 만들려면 손으로 실행하세요.",
+                    prof["라벨"], done_day)
+        print(f"  {prof['라벨']}: 이번 달 주문서({done_day})가 이미 있어 건너뜀")
+        return 0
     log.info("미국 모델 실행 — %s(%s) · 교차분할 %s",
              prof["라벨"], prof["key"], prof["split"])
     res = factor_global.run(prof["key"])

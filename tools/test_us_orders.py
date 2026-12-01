@@ -152,6 +152,21 @@ check(bool((qty == qty.round()).all()),
       "주문 수량이 전부 정수 (소수점 매매 안 함)")
 check(store.read("kor_trades").empty, "한국 원장은 비어 있음")
 
+print("\n[이번 달 주문서가 있으면 예약 실행은 건너뛰는가]")
+# 2026-12-01: 예약 실행이 8시간 넘게 안 와서 손으로 돌리면, 늦게 온 예약
+# 실행이 '이미 샀다'로 바뀐 상태 위에서 주문서를 다시 만들어 덮어씁니다.
+_n0 = len(store.read("us_trades"))
+check(uo._ordered_this_month(uo._prof("main")) == f"{date.today():%Y-%m-%d}",
+      "방금 만든 주문서가 이번 달 주문으로 잡힘")
+os.environ["GITHUB_EVENT_NAME"] = "schedule"
+_rc = uo.main(1, "main")
+os.environ.pop("GITHUB_EVENT_NAME")
+check(_rc == 0 and len(store.read("us_trades")) == _n0,
+      "예약 실행은 건너뛰고 원장도 그대로")
+check(uo._ordered_this_month(uo._prof("main"),
+                             today=date(2030, 1, 15)) == "",
+      "다음 달이면 다시 만듦")
+
 print("\n[1주 제약이 보고되는가]")
 import json  # noqa: E402
 j = json.loads((config.OUTPUT_DIR / "us_orders_latest.json")
