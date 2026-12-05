@@ -954,6 +954,17 @@ check(r_fix["미체결종목"] == ["264450"] and r_fix["미매수로돌림"] == 
 check(float(_tl2[_tl2["종목코드"] == "009970"].iloc[0]["체결가"]) == 62_400,
       "다시 올린 줄의 체결가로 고쳐짐")
 
+# 늦게 온 예약 실행이 이미 낸 주문서를 덮어쓰지 않도록, 마지막 주문서
+# 날짜를 원장에서 찾습니다 (2026-12-04 실측: 목요일 예약 실행이 24시간
+# 늦게 와서 금요일 아침 손으로 만든 주문서를 빈 주문서로 덮어씀).
+check(portfolio.last_order_day("main", today=date(2026, 10, 10))
+      == pd.Timestamp("2026-10-08"), "마지막 주문서 날짜 = 10/08")
+check(portfolio.last_order_day("alt", today=date(2026, 10, 1)) in (None,)
+      or portfolio.last_order_day("alt", today=date(2026, 10, 1))
+      < pd.Timestamp("2026-09-30"),
+      "체결내역만으로 들어온 원장밖 행(9/30)은 주문서로 치지 않음")
+check(portfolio.last_order_day("nobody") is None, "주문이 없으면 None")
+
 # 주문서에 없던 종목을 직접 샀어도 성과에 들어가야 합니다
 r_x = portfolio.record_fills("종목코드\t구분\t체결수량\t체결가\n005930\t매수\t3\t80000",
                              account="main", today=date(2026, 10, 9))

@@ -1362,6 +1362,24 @@ def log_trades_from_json(src, *, account: str, table: str = TRADES) -> dict:
             "프로필확인": d.get("프로필")}
 
 
+def last_order_day(account: str, *, table: str = TRADES,
+                   today: date | None = None):
+    """이 계좌에 주문서가 낸 주문 중 오늘 이전 가장 최근 날짜. 없으면 None.
+
+    체결내역만으로 들어온 '원장밖' 행은 주문서가 아니라 빼고 셉니다.
+    예약 실행이 늦게 도착했을 때 이미 주문서를 낸 주인지 가리는 데 씁니다.
+    """
+    t = pd.Timestamp(today or date.today()).normalize()
+    tl = trade_log(table=table, account=account)
+    if tl.empty:
+        return None
+    if "메모" in tl.columns:
+        tl = tl[~tl["메모"].astype(str).str.contains("원장밖", na=False)]
+    d = pd.to_datetime(tl["기준일"], errors="coerce").dt.normalize()
+    d = d[d <= t].dropna()
+    return d.max() if len(d) else None
+
+
 def trade_log(table: str = TRADES, account: str | None = None) -> pd.DataFrame:
     """쌓인 주문 원장. account를 주면 그 계좌만."""
     df = store.read(table)

@@ -32,6 +32,7 @@ seed를 건너뛰면 첫 주문서가 '100종목 신규 매수'로 나옵니다 
 """
 import json
 import logging
+import os
 import sys
 from datetime import date
 
@@ -78,6 +79,10 @@ def _setting_text(prof: dict) -> str:
             f" · 섹터상한 {cap}")
 
 
+# 예약 실행이 이 일수 안에 낸 주문서 뒤로 도착하면 건너뜁니다. 주 1회라
+# 6일이면 같은 주의 중복은 막고 다음 주 실행은 막지 않습니다.
+SKIP_DAYS = 6
+
 def main(tranches: int = 4, profile: str | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -88,6 +93,19 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
     http_util.install_log_redaction()
 
     prof = config.profile(profile)
+    last = portfolio.last_order_day(prof["key"], table=prof["trades_table"])
+    if (os.environ.get("GITHUB_EVENT_NAME") == "schedule" and last is not None
+            and (pd.Timestamp(date.today()) - last).days <= SKIP_DAYS):
+        # 2026-12-04 실측: 목요일(12/3) 예약 실행을 GitHub가 24시간 늦게
+        # 보냈습니다. 그사이 금요일 아침에 손으로 돌린 주문서(매도·매수 있음)를
+        # 늦게 온 예약 실행이 '이미 샀다'로 바뀐 상태 위에서 다시 만들어 빈
+        # 주문서로 덮어썼습니다. 최근 며칠 안에 주문서가 나갔으면 예약 실행은
+        # 건너뜁니다. 손으로 돌리면 그대로 다시 만듭니다.
+        msg = (f"{prof['라벨']} 계좌는 {last:%m/%d}에 주문서가 이미 나가 예약 "
+               f"실행을 건너뜁니다 — 다시 만들려면 손으로 실행하세요.")
+        log.warning(msg)
+        print(f"::notice title=예약 실행 건너뜀 ({prof['key']})::{msg}")
+        return 0
     log.info("모델 실행 — %s(%s) 순위 갱신 · 비중 %s · 섹터중립 %s · 섹터상한 %s",
              prof["라벨"], prof["key"], prof["weighting"],
              prof["sector_neutral"], prof["max_sector_pct"])

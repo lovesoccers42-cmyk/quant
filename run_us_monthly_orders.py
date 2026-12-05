@@ -123,6 +123,12 @@ def main(tranches: int = 1, profile: str | None = None) -> int:
                     "건너뜁니다 — 다시 만들려면 손으로 실행하세요.",
                     prof["라벨"], done_day)
         print(f"  {prof['라벨']}: 이번 달 주문서({done_day})가 이미 있어 건너뜀")
+        # 건너뛰어도 실행은 '성공'(초록)으로 끝나 돈 것처럼 보입니다
+        # (2026-12-05 "수동으로 돌았는데 자동으로 하나 더 돌았다"). 실행
+        # 화면 맨 위 Annotations에 건너뛴 사실이 보이게 남깁니다.
+        print(f"::notice title=예약 실행 건너뜀 ({prof['key']})::"
+              f"{prof['라벨']} 계좌는 이번 달 주문서({done_day})가 이미 있어 "
+              f"아무것도 바꾸지 않았습니다.")
         return 0
     log.info("미국 모델 실행 — %s(%s) · 교차분할 %s",
              prof["라벨"], prof["key"], prof["split"])

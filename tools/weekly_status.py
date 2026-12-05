@@ -24,6 +24,11 @@ KEEP = ("기준일", "주가기준일", "재무기준", "이번등분", "등분�
 
 
 def main() -> int:
+    if not any((config.OUTPUT_DIR / f).exists() for f in FILES.values()):
+        # 예약 실행이 '이미 이번 주 주문서가 있다'며 건너뛴 경우입니다.
+        # 빈 요약으로 덮어쓰면 대시보드의 이번 주 줄이 사라집니다.
+        print("이번 실행에서 나온 주문서가 없어 요약을 갱신하지 않습니다.")
+        return 0
     out = {"작성일": f"{date.today():%Y-%m-%d}", "계좌": {}}
     for key, fname in FILES.items():
         p = config.OUTPUT_DIR / fname
