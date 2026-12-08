@@ -450,6 +450,28 @@ else:
         check("10/19" in why, f"숨긴 사유에 날짜가 보임 — {why!r}")
         check(str(summ.loc["수익률 (퀀트 종목)", "은진"]) == "숨김",
               "시간가중 칸은 '–'가 아니라 '숨김'")
+
+        # 돈 — 수익률이 숨겨져도 원장 체결가로 센 금액은 나와야 합니다
+        # (2026-12-08 "실제 매매 수익과 계좌 수익도 눈에 잘 보이게").
+        def _ws(v):
+            x = round(float(v))
+            return ("+" if x > 0 else "−" if x < 0 else "") + f"{abs(x):,}원"
+
+        _pxp = perf.price_pivot(_price, set(CODES))
+        for _a, _n in (("main", "상수"), ("alt", "은진")):
+            _mm = perf.account_pnl(_trades, pd.DataFrame(_hl), _a, _pxp)
+            got_q = str(summ.loc["매매 수익 (퀀트 종목)", _n]) \
+                if "매매 수익 (퀀트 종목)" in summ.index else None
+            got_a = str(summ.loc["계좌 수익 (기존 종목 포함)", _n]) \
+                if "계좌 수익 (기존 종목 포함)" in summ.index else None
+            check(got_q == _ws(_mm["퀀트"]["손익"]),
+                  f"{_n} 매매 수익 = {got_q} (원장으로 직접 {_ws(_mm['퀀트']['손익'])})")
+            _jo = "은" if (ord(_n[-1]) - 0xAC00) % 28 else "는"
+            check(got_a == got_q,
+                  f"{_n}{_jo} 원래 종목이 없어 계좌 수익 = 매매 수익 ({got_a})")
+        check("합계 손익 (보유분)" not in summ.index
+              and "손익 합계 (원장)" not in summ.index,
+              "범위가 다른 예전 금액 줄은 빠짐 (금액이 두 벌로 보이지 않게)")
     warns = " ".join(w.value for w in at2.warning)
     check("은진" in warns and "alt·" not in warns,
           "경고문이 'alt'가 아니라 '은진'으로 적힘")
@@ -465,6 +487,13 @@ else:
         h.value for h in at2.subheader), "스코어보드가 그려짐")
     check("두 계좌 모두 평단 기준으로 비교" in md,
           "한쪽 시간가중이 숨겨지면 둘 다 평단 기준으로 겨루고 밝힘")
+    check(md.count('class="qb-money"') >= 2 and "매매 수익" in md
+          and "계좌 수익" in md,
+          f"스코어보드에 금액 두 줄 — 맨 위 띠와 성과 탭 "
+          f"({md.count('class=\"qb-money\"')}곳)")
+    caps = " ".join(c.value for c in at2.caption)
+    check("원래 종목은 매입가를 몰라" in caps,
+          "금액이 무엇을 셌는지 화면에 설명이 붙음")
     check("지수보다" not in md,
           "평단끼리 겨룰 때는 '지수보다'(시간가중 전용 비교)를 띄우지 않음")
     check("주간 라운드" not in md, "라운드는 둘 다 시간가중일 때만")

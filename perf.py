@@ -721,6 +721,227 @@ def cost_basis_return(pnl: pd.DataFrame) -> dict:
             "종목수": int(len(ok)), "이긴종목": int((ok["손익"] > 0).sum())}
 
 
+# ── 돈으로 — 매매 수익과 계좌 수익 ─────────────────────────────────
+# 수익률(%)만으로는 '그래서 얼마를 벌었나'를 알 수 없습니다 (2026-12-08
+# "실제 매매 수익과 계좌 수익도 눈에 잘 보이게"). 그래서 원장 체결가로
+# 종목마다 실현·평가손익을 세고, 종목을 둘로 나눕니다.
+#   퀀트 — 원장에 '매수'가 있는 종목 (수익률과 같은 범위, entry_dates)
+#   기존 — 측정 시작 때 이미 들고 있던 종목
+# 매매 수익 = 퀀트, 계좌 수익 = 퀀트 + 기존. 기존 종목은 매입단가를 모르므로
+# **첫 보유 스냅샷의 평가액을 원가로** 봅니다 — '측정을 시작한 뒤로 계좌가
+# 얼마나 벌었나'입니다. 은진처럼 원래 들고 있던 종목이 없으면 두 숫자가
+# 같아야 하고, 같습니다 (보유 평가액 곡선으로 따로 세면 스냅샷 시점 때문에
+# 은진 국장이 -268,074원 대 -167,714원으로 갈렸습니다, 2026-12-08 실측).
+def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
+                px: pd.DataFrame, entries: dict | None = None) -> dict:
+    """계좌의 매매 수익(퀀트 종목)과 계좌 수익(기존 종목 포함), 원장 체결가로.
+
+    종목마다 시간순으로 평단과 수량을 들고 갑니다.
+      출발 — 첫 스냅샷(측정 시작)에 있던 수량. 그날까지 원장에 체결된 매수는
+             체결가로, 나머지(원래 들고 있던 주식)는 그날 평가액/수량으로.
+             그날까지의 매도는 측정 전 일이라 셈하지 않습니다.
+      그 뒤 — 매수는 평단에 섞고, 매도는 (매도가 - 평단) × 수량을 실현손익으로.
+      지금 — 남은 수량 × (마지막 종가 - 평단)이 평가손익.
+    체결가가 그날 종가와 FILL_PRICE_GAP(50%)보다 다르면 오타로 보고 그날
+    종가로 셉니다 (sleeve_flows와 같은 규칙 — 91,000원/9,100원 사고).
+    가진 것보다 많이 판 부분은 원가를 몰라 빼고 '원가미상'으로 셉니다.
+
+    돌려주는 것
+        퀀트 / 기존 / 계좌: {"실현", "평가", "손익", "종목수"}
+        시작일, 원가미상_매도종목, 원가미상_매도금액, 오타보정, 가격없음
+        종목별: 종목코드·종목명·구분(퀀트/기존)·상태·보유수량·평단·현재가·
+                실현손익·미실현손익·손익·매도금액·원가출처
+    """
+    def _bucket() -> dict:
+        return {"실현": 0.0, "평가": 0.0, "손익": 0.0, "종목수": 0}
+
+    out = {"퀀트": _bucket(), "기존": _bucket(), "계좌": _bucket(),
+           "시작일": None, "원가미상_매도종목": 0, "원가미상_매도금액": 0.0,
+           "오타보정": 0, "가격없음": 0, "종목별": pd.DataFrame()}
+    entries = entries if entries is not None else entry_dates(trades, account)
+    ff = (px.sort_index().ffill() if px is not None and len(px)
+          else pd.DataFrame())
+    last = ff.iloc[-1] if len(ff) else pd.Series(dtype="float64")
+
+    def _close(code, day):
+        if code not in ff.columns or day is None or pd.isna(day):
+            return None
+        upto = ff.loc[:pd.Timestamp(day), code].dropna()
+        return float(upto.iloc[-1]) if len(upto) else None
+
+    # ── 출발점: 첫 스냅샷 ──
+    start: dict[str, tuple[float, float]] = {}       # 코드 → (수량, 단가)
+    names: dict[str, str] = {}
+    s0 = None
+    if holdings_log is not None and not holdings_log.empty:
+        hl = holdings_log[holdings_log["계좌"].astype(str) == str(account)].copy()
+        if len(hl):
+            hl["_d"] = pd.to_datetime(hl["기준일"]).dt.normalize()
+            hl["_c"] = _code6(hl["종목코드"])
+            s0 = hl["_d"].min()
+            for _, r in hl[hl["_d"] == s0].iterrows():
+                v = pd.to_numeric(r.get("평가금액"), errors="coerce")
+                q = pd.to_numeric(r.get("수량"), errors="coerce")
+                if not (pd.notna(v) and v > 0):
+                    continue
+                if not (pd.notna(q) and q > 0):
+                    c0 = _close(r["_c"], s0)
+                    if not c0:
+                        continue
+                    q = v / c0
+                start[r["_c"]] = (float(q), float(v) / float(q))
+            for c, n in zip(hl["_c"], hl.get("종목명", pd.Series(dtype=str)).astype(str)):
+                if n and n != "nan":
+                    names.setdefault(c, n)
+    out["시작일"] = s0
+
+    # ── 체결 ──
+    fills = pd.DataFrame(columns=["c", "d", "q", "p", "sell"])
+    if trades is not None and not trades.empty:
+        t = trades[trades["계좌"].astype(str) == str(account)].copy()
+        p = pd.to_numeric(t.get("체결가"), errors="coerce")
+        q = pd.to_numeric(t.get("체결수량"), errors="coerce")
+        kind = t["구분"].astype(str)
+        sell = kind.str.contains("|".join(SELL_WORDS), na=False)
+        buy = kind.str.contains("|".join(BUY_WORDS), na=False) & ~sell
+        ok = p.notna() & q.notna() & (q > 0) & (sell | buy)
+        t = t[ok]
+        if len(t):
+            d = pd.to_datetime(t.get("체결일"), errors="coerce")
+            d = d.fillna(pd.to_datetime(t["기준일"], errors="coerce")).dt.normalize()
+            fills = pd.DataFrame({"c": _code6(t["종목코드"]).to_numpy(),
+                                  "d": d.to_numpy(), "q": q[ok].to_numpy(),
+                                  "p": p[ok].to_numpy(), "sell": sell[ok].to_numpy()})
+            for c, n in zip(fills["c"], t["종목명"].astype(str)):
+                if n and n != "nan":
+                    names.setdefault(c, n)
+            fills = fills.sort_values(["d", "sell"], ascending=[True, False],
+                                      kind="stable")
+
+    def _fix(code, fp, day):
+        ref = _close(code, day)
+        if ref and abs(fp / ref - 1) > FILL_PRICE_GAP:
+            out["오타보정"] += 1
+            return ref
+        return fp
+
+    rows = []
+    for code in sorted(set(start) | set(fills["c"])):
+        g = fills[fills["c"] == code]
+        before = g[g["d"] <= s0] if s0 is not None else g.iloc[0:0]
+        after = g[g["d"] > s0] if s0 is not None else g
+        qty = cost = 0.0
+        src = "원장"
+        if code in start:
+            q0, p0 = start[code]
+            # 시작 수량 중 원장에 체결가가 있는 매수분은 체결가로, 나머지는
+            # 원래 들고 있던 주식 — 시작일 평가액이 원가입니다.
+            pre = before[~before["sell"].astype(bool)]
+            got_q = got_c = 0.0
+            for _, f in pre.iloc[::-1].iterrows():       # 최근 매수부터
+                take = min(float(f["q"]), q0 - got_q)
+                if take <= 0:
+                    break
+                got_q += take
+                got_c += take * _fix(code, float(f["p"]), f["d"])
+            legacy = max(0.0, q0 - got_q)
+            qty, cost = q0, got_c + legacy * p0
+            if legacy > 1e-9:
+                src = "시작일 평가액" if got_q <= 1e-9 else "원장+시작일"
+
+        # 퀀트가 처음 산 날(주문 기준일) 앞은 '기존', 그날부터는 '퀀트'입니다
+        # — 수익률(sleeve_positions)과 같은 경계. 그날 들고 있던 주식은
+        # 그날 종가에 넘겨받은 것으로 보고, 그때까지의 등락은 기존 몫입니다.
+        # (2026-12-08 실측: 에스텍 38주를 10/23에 정리하고 11/13에 퀀트가
+        # 새로 샀는데, 10월 매도 손익이 퀀트로 잡혔습니다.)
+        e = entries.get(code)
+        side = "퀀트" if (e is not None and (s0 is None or e <= s0)) else "기존"
+        acc = {s: {"실현": 0.0, "평가": 0.0, "매도": 0.0, "거래": False}
+               for s in ("기존", "퀀트")}
+
+        def _handover(day):
+            nonlocal cost
+            if qty > 0:
+                c_e = _close(code, day)
+                if c_e:
+                    acc["기존"]["평가"] += c_e * qty - cost
+                    acc["기존"]["거래"] = True
+                    cost = c_e * qty
+
+        unk_q = unk_amt = 0.0
+        for _, f in after.iterrows():
+            if side == "기존" and e is not None and f["d"] >= e:
+                _handover(e)
+                side = "퀀트"
+            n_, fp = float(f["q"]), _fix(code, float(f["p"]), f["d"])
+            if f["sell"]:
+                avail = min(n_, qty)
+                if avail > 0:
+                    avg = cost / qty
+                    acc[side]["실현"] += (fp - avg) * avail
+                    acc[side]["매도"] += fp * avail
+                    acc[side]["거래"] = True
+                    cost -= avg * avail
+                    qty -= avail
+                if n_ - avail > 1e-9:
+                    unk_q += n_ - avail
+                    unk_amt += fp * (n_ - avail)
+            else:
+                qty += n_
+                cost += fp * n_
+                acc[side]["거래"] = True
+            if qty < 1e-9:
+                qty, cost = 0.0, 0.0
+        if side == "기존" and e is not None:
+            _handover(e)
+            side = "퀀트"
+        if unk_q > 0:
+            out["원가미상_매도종목"] += 1
+            out["원가미상_매도금액"] += unk_amt
+
+        cur = last.get(code)
+        cur = float(cur) if cur is not None and pd.notna(cur) else float("nan")
+        unreal = float("nan")
+        if qty > 0:
+            if np.isfinite(cur):
+                unreal = cur * qty - cost
+                acc[side]["평가"] += unreal
+            else:
+                out["가격없음"] += 1
+        for s in ("기존", "퀀트"):
+            a = acc[s]
+            now = (s == side)
+            held = now and qty > 0
+            if not (a["거래"] or held or a["매도"] > 0):
+                continue
+            if not now and abs(a["실현"]) + abs(a["평가"]) < 1e-9 and a["매도"] <= 0:
+                continue
+            rows.append({"종목코드": code, "종목명": names.get(code, ""), "구분": s,
+                         "상태": "보유" if held else ("넘김" if not now else "정리"),
+                         "보유수량": qty if held else 0.0,
+                         "평단": cost / qty if held else float("nan"),
+                         "현재가": cur,
+                         "실현손익": a["실현"] if a["매도"] > 0 else float("nan"),
+                         "미실현손익": (unreal if held else
+                                    (a["평가"] if not now and a["평가"] else float("nan"))),
+                         "손익": a["실현"] + a["평가"], "매도금액": a["매도"],
+                         "원가출처": src})
+            b = out[s]
+            b["실현"] += a["실현"]
+            b["평가"] += a["평가"]
+            b["종목수"] += 1
+    for s in ("퀀트", "기존"):
+        b = out[s]
+        b["손익"] = b["실현"] + b["평가"]
+        for k in ("실현", "평가", "손익", "종목수"):
+            out["계좌"][k] += b[k]
+    if rows:
+        out["종목별"] = (pd.DataFrame(rows)
+                        .sort_values("손익", ascending=False)
+                        .reset_index(drop=True))
+    return out
+
+
 # ── 규칙 준수 ───────────────────────────────────────────────────────
 def rule_check(state: pd.DataFrame, trades: pd.DataFrame, account: str, *,
                sector_map: dict | None = None, n_target: int = 100,
