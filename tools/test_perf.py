@@ -466,6 +466,29 @@ _m3 = perf.account_pnl(_trm, pd.DataFrame(), "main", _pxm)
 check(_m3["시작일"] is None and _m3["기존"]["종목수"] == 0,
       "보유목록이 없으면 원장 매수 종목만으로 셈 (기존 없음)")
 
+# ── 체결단가 오타가 '아픈 손가락'으로 새지 않는가 (2026-12-10) ─────
+# 혜인 11주를 7,4xx원에 샀는데 74,000원으로 올라가 평단 23,554원,
+# '아픈 손가락' -73.3%로 떴습니다. 수익률·매매 수익은 이미 그날 종가로
+# 막고 있었는데 보유 종목 평단(position_pnl)만 날것을 썼습니다.
+print("\n[체결단가 오타 — 평단·아픈 손가락이 그날 종가로 막히고, 목록에 뜨는가]")
+_hlB = pd.concat([_hlm, pd.DataFrame([
+    {"기준일": _T("2026-10-21"), "계좌": "main", "종목코드": c, "종목명": c,
+     "평가금액": v, "수량": q} for c, v, q in (("A", 55_000.0, 5.0),
+                                              ("M", 1_060_000.0, 20.0),
+                                              ("B", 60_000.0, 3.0))])],
+                 ignore_index=True)
+_pp = perf.position_pnl(_trm, _hlB, _pxm, "main")
+_bB = _pp[_pp["종목코드"] == "B"].iloc[0]
+check(abs(_bB["평단"] - 20_000) < 1e-6 and abs(_bB["수익률"] - 0.05) < 1e-9,
+      f"오타 200,000원 대신 그날 종가 20,000원이 평단 ({_bB['평단']:,.0f}, "
+      f"{_bB['수익률']:+.1%})")
+_sf = perf.suspect_fills(_trm, "main", _pxm)
+check(len(_sf) == 1 and _sf.iloc[0]["종목코드"] == "B"
+      and abs(_sf.iloc[0]["배율"] - 10) < 1e-9,
+      f"오타 의심 목록에 그 한 건만 ({len(_sf)}건, {_sf['종목코드'].tolist()})")
+check(len(perf.suspect_fills(_trm[_trm["종목코드"] != "B"], "main", _pxm)) == 0,
+      "멀쩡한 체결은 목록에 안 뜸")
+
 print()
 if FAIL:
     print(f"실패 {FAIL}건 — 고치기 전에는 수익률 숫자를 믿지 마세요.")

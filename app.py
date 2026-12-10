@@ -533,6 +533,9 @@ def _account_perf(acct: str, market: str = "kr") -> dict:
     # 돈으로 — 매매 수익(퀀트 종목)과 계좌 수익(원래 들고 있던 종목 포함).
     # 원장 체결가로 세므로 거래일이 하루뿐이어도 나옵니다.
     out["돈"] = perf.account_pnl(trades, hlog, acct, px)
+    # 체결단가 오타 의심 — 계산은 그날 종가로 대신하지만 원장은 틀린 채라
+    # 화면에 띄워 고쳐 올리게 합니다 (fill_typo_warning).
+    out["오타의심"] = perf.suspect_fills(trades, acct, px)
 
     if pos.empty:
         out["이유"] = "계좌기록없음"
@@ -1730,6 +1733,42 @@ def render_fs_vintage(run_info: dict, market: str) -> None:
                 + "".join(f'<div class="qb-sub">{r}</div>' for r in rows))
 
 
+def fill_typo_warning(rows) -> None:
+    """체결단가 오타로 보이는 원장 기록을 알리고, 고치는 방법을 적습니다.
+
+    계산(수익률·매매 수익·평단)은 그날 종가로 대신해서 크게 틀리지 않지만,
+    원장에는 틀린 값이 그대로 남습니다. 한 줄만 고쳐 다시 올리면 됩니다 —
+    record_fills가 이미 체결된 다른 줄은 건드리지 않습니다.
+    (2026-12-10 실측: 혜인 74,000원 → 아픈 손가락 -73.3%)
+    """
+    names = {a: lab.split(" (")[0] for lab, a in ACCOUNTS.items()}
+    lines, files = [], []
+    for r in rows:
+        bad = r.get("오타의심")
+        if bad is None or len(bad) == 0:
+            continue
+        mk = r.get("시장", "kr")
+        who = names.get(r["계좌"], r["계좌"])
+        pre = "fills_us_" if mk == "us" else "fills_"
+        for _, f in bad.iterrows():
+            def _p(v):
+                return (f"${v:,.2f}" if mk == "us" else f"{v:,.0f}원")
+            d = pd.Timestamp(f["기준일"])
+            lines.append(f"- {who}·{PERF_MARKETS[mk]['라벨']} **{f['종목명']}** "
+                         f"{d:%m/%d} {f['구분']} {float(f['체결수량']):,.0f}주 — "
+                         f"체결단가 **{_p(float(f['체결가']))}**, 그날 종가 "
+                         f"{_p(float(f['그날종가']))} ({float(f['배율']):.1f}배)")
+            files.append(f"`{pre}{r['계좌']}_{d:%Y-%m-%d}.csv`")
+    if not lines:
+        return
+    st.warning(
+        "**체결단가 오타로 보이는 기록이 있습니다** — 계산에는 그날 종가를 "
+        "대신 썼습니다.\n\n" + "\n".join(lines) +
+        "\n\n증권사에서 실제 체결단가를 확인해 **그 종목 한 줄만** 담은 "
+        "체결내역(" + ", ".join(dict.fromkeys(files)) + ")을 inbox에 올리고 "
+        "데이터 관리를 돌리면 고쳐집니다. 이미 들어간 다른 체결은 그대로 둡니다.")
+
+
 def perf_strip() -> None:
     """화면 맨 위 — 계좌 수익률. 제일 먼저 보고 싶은 숫자입니다.
 
@@ -1786,6 +1825,8 @@ def perf_strip() -> None:
             + "\n\n체결내역(체결가·체결수량·체결일)을 inbox에 올리면 "
               "복구됩니다. 위에 보이는 수익률은 **평단 기준**이고 그건 맞는 "
               "숫자입니다.")
+
+    fill_typo_warning(rows)
 
     done = [r for r in rows if r["가능"]]
     bits = []
@@ -2127,6 +2168,7 @@ def render_perf(market: str) -> None:
                 if r["이유"] == "주가없음":
                     st.error(f"{LBL[a]}({MK}) — 주가 데이터를 받지 "
                              f"못했습니다. {P['price_hint']}")
+            fill_typo_warning(list(RS.values()))
 
             # 종목별 손익·규칙 준수를 미리 계산해 요약 표에 같이 올립니다
             PNL, RC = {}, {}

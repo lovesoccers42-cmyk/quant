@@ -510,6 +510,62 @@ def index_benchmark(px: pd.DataFrame, shares: pd.Series, *,
 
 
 # ── 종목별 손익 ─────────────────────────────────────────────────────
+def _fill_ref_close(t: pd.DataFrame, px: pd.DataFrame | None) -> pd.Series:
+    """원장 각 줄의 체결일(없으면 기준일) 종가 — 그날 장이 없으면 그 전 종가."""
+    out = pd.Series(np.nan, index=t.index, dtype="float64")
+    if px is None or px.empty or t.empty:
+        return out
+    ff = px.sort_index().ffill()
+    day = pd.to_datetime(t.get("체결일"), errors="coerce")
+    day = day.fillna(pd.to_datetime(t["기준일"], errors="coerce")).dt.normalize()
+    codes = _code6(t["종목코드"])
+    for i, c, d in zip(t.index, codes, day):
+        if c in ff.columns and pd.notna(d):
+            s = ff.loc[:d, c].dropna()
+            if len(s):
+                out[i] = float(s.iloc[-1])
+    return out
+
+
+def _guard_fill_prices(t: pd.DataFrame, px: pd.DataFrame | None) -> pd.Series:
+    """체결가 — 그날 종가와 FILL_PRICE_GAP보다 다르면 그날 종가로 바꾼 값."""
+    p = pd.to_numeric(t.get("체결가"), errors="coerce")
+    ref = _fill_ref_close(t, px)
+    bad = p.notna() & ref.notna() & ((p / ref - 1).abs() > FILL_PRICE_GAP)
+    return p.where(~bad, ref)
+
+
+def suspect_fills(trades: pd.DataFrame, account: str,
+                  px: pd.DataFrame | None) -> pd.DataFrame:
+    """체결단가가 그날 종가와 FILL_PRICE_GAP(50%)보다 다른 체결 — 오타 의심.
+
+    계산은 그날 종가로 대신하지만(_guard_fill_prices), 원장에는 틀린 값이
+    그대로 남습니다. 화면에 띄워 증권사 체결가로 고쳐 올리게 하려는 목록입니다.
+    """
+    cols = ["기준일", "체결일", "구분", "종목코드", "종목명", "체결가",
+            "체결수량", "그날종가", "배율"]
+    if trades is None or trades.empty or px is None or px.empty:
+        return pd.DataFrame(columns=cols)
+    t = trades[trades["계좌"].astype(str) == str(account)]
+    p = pd.to_numeric(t.get("체결가"), errors="coerce")
+    t = t[p.notna()]
+    if t.empty:
+        return pd.DataFrame(columns=cols)
+    p = pd.to_numeric(t["체결가"], errors="coerce")
+    ref = _fill_ref_close(t, px)
+    bad = ref.notna() & ((p / ref - 1).abs() > FILL_PRICE_GAP)
+    if not bad.any():
+        return pd.DataFrame(columns=cols)
+    out = t[bad].copy()
+    out["종목코드"] = _code6(out["종목코드"])
+    out["그날종가"] = ref[bad]
+    out["배율"] = p[bad] / ref[bad]
+    for c in cols:
+        if c not in out.columns:
+            out[c] = np.nan
+    return out[cols].sort_values("기준일").reset_index(drop=True)
+
+
 def position_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame,
                  px: pd.DataFrame, account: str, *,
                  cost_basis: pd.Series | None = None) -> pd.DataFrame:
@@ -532,7 +588,11 @@ def position_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame,
         if not trades.empty else trades
     avg: dict[str, float] = {}
     if len(t):
-        p = pd.to_numeric(t.get("체결가"), errors="coerce")
+        # 체결단가 오타(0 하나 더)는 그날 종가로 셉니다 — 수익률·매매 수익과
+        # 같은 규칙(FILL_PRICE_GAP). 2026-12-10 실측: 혜인 11주를 7,4xx원에
+        # 샀는데 74,000원으로 올라가 평단이 23,554원이 되고, '아픈 손가락'에
+        # -73.3%로 떴습니다.
+        p = _guard_fill_prices(t, px)
         q = pd.to_numeric(t.get("체결수량"), errors="coerce")
         kind = t["구분"].astype(str)
         buy = (p.notna() & q.notna() & (q > 0)
