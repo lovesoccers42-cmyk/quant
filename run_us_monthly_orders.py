@@ -159,6 +159,16 @@ def main(tranches: int = 1, profile: str | None = None) -> int:
             f"capital <달러금액>\n"
             "한국의 QUANT_CAPITAL_KRW로 넘어가지 않습니다 — 원화가 달러 "
             "계좌에 들어가는 사고를 막기 위해 일부러 막아 둡니다.")
+    # 이익만 더하는 복리 — 약정액 + 퀀트 매매 수익(>0)까지 (portfolio.compound_base).
+    try:
+        qp = portfolio.quant_profit(prof)
+    except Exception as e:                     # 복리 계산 실패로 주문서를 막지 않음
+        log.warning("복리: 매매 수익 계산 실패 — 예전 규칙으로 (%s)", e)
+        qp = None
+    capital, compound_note = portfolio.compound_base(
+        cap_info, qp["매매수익"] if qp else None)
+    if compound_note:
+        log.info("복리: %s → 배정 기준 $%.2f", compound_note, capital)
     log.info("운용기준 $%.2f (약정 $%.2f / 평가 $%.2f + 예수금 $%.2f = $%.2f)",
              capital, pledged, float(cap_info.get("평가액") or 0), cash, measured)
 
@@ -220,7 +230,8 @@ def main(tranches: int = 1, profile: str | None = None) -> int:
             {"항목": "계좌 실측 (평가액+예수금)", "값": _fmt(measured)},
             {"항목": "배정 기준",
              "값": (_fmt(capital)
-                   + ("  (약정액)" if pledged >= measured and pledged > 0
+                   + (f"  ({compound_note})" if compound_note.startswith("약정액 ")
+                      else "  (약정액)" if pledged >= measured and pledged > 0
                       else "  (계좌 실측 — 약정액을 넘었습니다)"))},
             {"항목": "종목당 배정액", "값": _fmt(r.get("종목당배정액"))},
             {"항목": "종목별 배정액 범위",

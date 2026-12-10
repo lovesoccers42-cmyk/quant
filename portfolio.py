@@ -1425,6 +1425,83 @@ def _ramp(r, 약정: float, today: date | None = None) -> dict:
     return out
 
 
+def quant_profit(prof: dict) -> dict | None:
+    """퀀트 매매 수익(실현+평가) — 대시보드 '매매 수익'과 **같은 셈**입니다.
+
+    data/의 원장·보유기록·주가로 perf.account_pnl을 돌립니다. 주문서
+    워크플로는 주가(kor_price / global_price)를 이미 내려받으므로 따로
+    받을 것이 없습니다. 하나라도 없으면 None — 모르는 이익을 0으로 치고
+    넘어가는 게 아니라 '복리 없이' 예전 규칙으로 돌아갑니다.
+    """
+    import perf
+    acct = str(prof["key"])
+    trades = store.read(prof["trades_table"])
+    if trades.empty or "계좌" not in trades.columns:
+        return None
+    t = trades[trades["계좌"].astype(str) == acct]
+    if t.empty:
+        return None
+    hlog = store.read(prof["holdings_log"])
+    h = (hlog[hlog["계좌"].astype(str) == acct]
+         if not hlog.empty and "계좌" in hlog.columns else pd.DataFrame())
+    us = str(prof["trades_table"]).startswith("us_")
+    tbl, cols = (("global_price", ("Date", "Symbol", "Close")) if us
+                 else ("kor_price", ("날짜", "종목코드", "종가")))
+    if not store.exists(tbl):
+        log.warning("복리: %s가 없어 매매 수익을 못 셉니다 — 예전 규칙으로", tbl)
+        return None
+    days = pd.to_datetime(t["기준일"], errors="coerce")
+    if len(h):
+        days = pd.concat([days, pd.to_datetime(h["기준일"], errors="coerce")])
+    first = days.min() - pd.Timedelta(days=10)
+    codes = set(perf._code6(t["종목코드"]))
+    if len(h):
+        codes |= set(perf._code6(h["종목코드"]))
+    try:
+        price = pd.read_parquet(
+            store.path(tbl), columns=list(cols),
+            filters=[(cols[0], ">=", first), (cols[1], "in", sorted(codes))])
+    except Exception as e:                      # 필터를 못 쓰는 옛 파일
+        log.warning("복리: 주가를 걸러 읽지 못해 전체를 읽습니다 (%s)", e)
+        price = pd.read_parquet(store.path(tbl), columns=list(cols))
+    price = price.rename(columns=dict(zip(cols, ("날짜", "종목코드", "종가"))))
+    px = perf.price_pivot(price, codes)
+    if px.empty:
+        return None
+    m = perf.account_pnl(trades, hlog, acct, px)
+    q = m["퀀트"]
+    if not q["종목수"]:
+        return None
+    return {"매매수익": float(q["손익"]), "실현": float(q["실현"]),
+            "평가": float(q["평가"]), "종목수": int(q["종목수"]),
+            "주가기준일": pd.Timestamp(px.index.max()),
+            "오타보정": int(m["오타보정"])}
+
+
+def compound_base(cap_info: dict, profit: float | None) -> tuple[float, str]:
+    """이익만 더하는 복리 — (배정 기준, 설명).
+
+        배정 기준 = max(운용기준, 약정액 + 매매 수익)   (매매 수익 > 0일 때만)
+
+    운용기준은 이미 max(약정액, 계좌 실측)입니다. 손실이면 더하지 않아
+    약정액 아래로 줄지 않습니다 (2026-12-10 결정). config.COMPOUND_GAINS가
+    꺼져 있거나 매매 수익을 못 셌으면 운용기준 그대로입니다.
+    """
+    base = float(cap_info.get("운용기준") or 0.0)
+    pledged = float(cap_info.get("약정액") or 0.0)
+    if not config.COMPOUND_GAINS or pledged <= 0:
+        return base, ""
+    if profit is None:
+        return base, "매매 수익을 못 세서 복리 없이"
+    if profit <= 0:
+        return base, f"매매 수익 {profit:+,.0f} — 손실이라 더하지 않음"
+    grown = pledged + float(profit)
+    if grown <= base:
+        return base, (f"약정액+매매 수익 {grown:,.0f}보다 계좌 실측이 커서 "
+                      "실측 기준")
+    return grown, f"약정액 {pledged:,.0f} + 매매 수익 {profit:+,.0f}"
+
+
 def load_capital(table: str = CAPITAL, *, today: date | None = None) -> dict:
     """마지막 자금 기록. 없으면 빈 dict.
 

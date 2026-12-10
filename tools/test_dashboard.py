@@ -487,10 +487,11 @@ else:
         h.value for h in at2.subheader), "스코어보드가 그려짐")
     check("두 계좌 모두 평단 기준으로 비교" in md,
           "한쪽 시간가중이 숨겨지면 둘 다 평단 기준으로 겨루고 밝힘")
-    check(md.count('class="qb-money"') >= 2 and "매매 수익" in md
-          and "계좌 수익" in md,
-          f"스코어보드에 금액 두 줄 — 맨 위 띠와 성과 탭 "
-          f"({md.count('class=\"qb-money\"')}곳)")
+    # f-string 안에 역슬래시를 쓰면 3.11(Actions)에서 문법 오류입니다 —
+    # 로컬 3.13에서는 통과해서 못 잡았습니다 (2026-12-10 데이터 관리 실패).
+    n_money = md.count('class="qb-money"')
+    check(n_money >= 2 and "매매 수익" in md and "계좌 수익" in md,
+          f"스코어보드에 금액 두 줄 — 맨 위 띠와 성과 탭 ({n_money}곳)")
     caps = " ".join(c.value for c in at2.caption)
     check("원래 종목은 매입가를 몰라" in caps,
           "금액이 무엇을 셌는지 화면에 설명이 붙음")

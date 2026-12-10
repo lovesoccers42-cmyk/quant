@@ -1277,6 +1277,87 @@ check(res10["매도"] == 1 and res10["매수"] == 1,
       f"1종목 빠지면 1종목 채움 (매도 {res10['매도']}/매수 {res10['매수']})")
 check(len(store.read(ST8)) == 100, f"100종목 유지 ({len(store.read(ST8))})")
 
+# ── 늦게 온 예약 실행 — '같은 주'만 건너뛴다 (2026-12-10) ─────────────
+# 예전 규칙 '6일 안'은 금요일(12/4)에 손으로 돌린 다음 주 목요일(12/10)
+# 예약 실행까지 건너뛰었습니다 — 정확히 6일째라서.
+print("\n[늦게 온 예약 실행 — 같은 주만 건너뛰고 다음 주는 돈다]")
+import run_weekly  # noqa: E402
+_sw = run_weekly._same_week
+_T = pd.Timestamp
+check(not _sw(_T("2026-12-04"), date(2026, 12, 10)),
+      "금 12/4 주문 → 다음 주 목 12/10 예약 실행은 돈다 (6일째)")
+check(_sw(_T("2026-12-04"), date(2026, 12, 4)),
+      "같은 날 늦게 온 예약 실행은 건너뜀 (12/4 사고)")
+check(_sw(_T("2026-12-03"), date(2026, 12, 5)),
+      "목요일 주문 뒤 토요일까지 밀린 예약 실행도 건너뜀")
+check(_sw(_T("2026-12-09"), date(2026, 12, 10)),
+      "수요일에 손으로 돌렸으면 그 주 목요일 예약은 건너뜀")
+check(not _sw(_T("2026-12-06"), date(2026, 12, 7)),
+      "일요일 → 월요일은 다른 주")
+check(not _sw(None, date(2026, 12, 10)), "주문 기록이 없으면 돈다")
+
+# ── 이익만 더하는 복리 (2026-12-10 결정) ─────────────────────────────
+# 배정 기준 = max(약정액, 계좌 실측, 약정액 + 매매 수익) — 손실이면 안 더함.
+print("\n[이익만 더하는 복리 — 약정액 아래로는 안 줄고 이익만 더한다]")
+import config  # noqa: E402
+_cap = {"운용기준": 30_000_000.0, "약정액": 30_000_000.0}
+_b, _n = portfolio.compound_base(_cap, 725_834.0)
+check(abs(_b - 30_725_834) < 1e-6 and _n.startswith("약정액 "),
+      f"이익 +725,834 → 배정 기준 30,725,834 ({_b:,.0f} · {_n})")
+_b, _n = portfolio.compound_base(_cap, -268_074.0)
+check(_b == 30_000_000 and "손실" in _n,
+      f"손실이면 약정액 그대로 ({_b:,.0f} · {_n})")
+_b, _n = portfolio.compound_base(_cap, None)
+check(_b == 30_000_000, f"매매 수익을 못 세면 예전 규칙 ({_b:,.0f})")
+_b, _n = portfolio.compound_base({"운용기준": 31_000_000.0,
+                                  "약정액": 30_000_000.0}, 500_000.0)
+check(_b == 31_000_000, f"계좌 실측이 더 크면 실측 그대로 ({_b:,.0f})")
+_b, _n = portfolio.compound_base({"운용기준": 2_500_000.0, "약정액": 0.0},
+                                 500_000.0)
+check(_b == 2_500_000, "약정액이 없으면 건드리지 않음")
+_old = config.COMPOUND_GAINS
+config.COMPOUND_GAINS = False
+_b, _n = portfolio.compound_base(_cap, 725_834.0)
+config.COMPOUND_GAINS = _old
+check(_b == 30_000_000 and _n == "", "설정으로 끄면 예전 규칙")
+
+# 주문서가 쓰는 매매 수익이 대시보드와 같은 셈인가 — 원장·보유기록·주가로.
+#   A: 10/12 10주 @10,000 → 지금 11,000            평가 +10,000
+#   B: 10/12 5주 @20,000, 10/16 5주 @22,000 매도  실현 +10,000
+#   C: 체결단가 오타 75,000 (그날 종가 7,500) → 종가로, 4주 × 지금 8,000  평가 +2,000
+_D = pd.bdate_range("2026-10-12", "2026-10-23")
+store.write("kor_price", pd.DataFrame(
+    [{"날짜": d, "종목코드": c, "종가": float(v)}
+     for d in _D for c, v in (("000A01", 10_000 if d < _D[-1] else 11_000),
+                             ("000B01", 20_000 if d < _D[4] else 22_000),
+                             ("000C01", 7_500 if d < _D[-1] else 8_000))]))
+_fl = lambda c, k, p, q, d: {"기준일": _T("2026-10-09"), "계좌": "main", "구분": k,
+                              "종목코드": c, "종목명": c, "체결가": p,
+                              "체결수량": q, "체결일": _T(d)}
+store.write("kor_trades_cq", pd.DataFrame([
+    _fl("000A01", "매수", 10_000.0, 10.0, "2026-10-12"),
+    _fl("000B01", "매수", 20_000.0, 5.0, "2026-10-12"),
+    _fl("000B01", "매도", 22_000.0, 5.0, "2026-10-16"),
+    _fl("000C01", "매수", 75_000.0, 4.0, "2026-10-12"),
+    _fl("000A01", "매수", 10_000.0, 10.0, "2026-10-12") | {"계좌": "alt"}]))
+store.write("kor_hlog_cq", pd.DataFrame([
+    {"기준일": _T("2026-10-12"), "계좌": "main", "종목코드": c, "종목명": c,
+     "평가금액": v, "수량": q}
+    for c, v, q in (("000A01", 100_000.0, 10.0), ("000B01", 100_000.0, 5.0),
+                    ("000C01", 30_000.0, 4.0))]))
+_qp = portfolio.quant_profit({"key": "main", "trades_table": "kor_trades_cq",
+                              "holdings_log": "kor_hlog_cq"})
+check(_qp is not None and abs(_qp["매매수익"] - 22_000) < 1e-6
+      and abs(_qp["실현"] - 10_000) < 1e-6 and _qp["오타보정"] == 1,
+      f"주문서의 매매 수익 = 손으로 센 +22,000 (실현 +10,000, 오타는 종가로) "
+      f"({_qp and _qp['매매수익']:+,.0f})")
+_b, _n = portfolio.compound_base({"운용기준": 1_000_000.0, "약정액": 1_000_000.0},
+                                 _qp["매매수익"] if _qp else None)
+check(abs(_b - 1_022_000) < 1e-6, f"그 이익이 배정 기준에 더해짐 ({_b:,.0f})")
+check(portfolio.quant_profit({"key": "nobody", "trades_table": "kor_trades_cq",
+                              "holdings_log": "kor_hlog_cq"}) is None,
+      "원장에 없는 계좌는 None (예전 규칙으로)")
+
 shutil.rmtree(TMP, ignore_errors=True)
 
 if fails:

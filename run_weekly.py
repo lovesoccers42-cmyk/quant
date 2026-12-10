@@ -79,9 +79,21 @@ def _setting_text(prof: dict) -> str:
             f" · 섹터상한 {cap}")
 
 
-# 예약 실행이 이 일수 안에 낸 주문서 뒤로 도착하면 건너뜁니다. 주 1회라
-# 6일이면 같은 주의 중복은 막고 다음 주 실행은 막지 않습니다.
-SKIP_DAYS = 6
+def _same_week(last, today: date | None = None) -> bool:
+    """마지막 주문서가 **이번 주(월~일, 한국시간)**에 나갔는지.
+
+    예전 규칙은 '6일 안'이었는데, 금요일에 손으로 돌린 다음 주 목요일 예약
+    실행이 정확히 6일째라 **정상 실행까지 건너뛸 뻔했습니다** (2026-12-10:
+    12/4 금요일 주문 → 12/10 목요일 예약). 등분 차례도 같은 주(ISO 주)로
+    정하므로 기준을 같은 주로 맞춥니다 — 같은 주에 두 번은 막고, 다음 주는
+    요일과 상관없이 돕니다.
+    """
+    if last is None or pd.isna(last):
+        return False
+    now = (pd.Timestamp(today) if today is not None
+           else pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None))
+    a, b = pd.Timestamp(last).isocalendar(), now.isocalendar()
+    return (a[0], a[1]) == (b[0], b[1])
 
 def main(tranches: int = 4, profile: str | None = None) -> int:
     logging.basicConfig(
@@ -94,15 +106,14 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
 
     prof = config.profile(profile)
     last = portfolio.last_order_day(prof["key"], table=prof["trades_table"])
-    if (os.environ.get("GITHUB_EVENT_NAME") == "schedule" and last is not None
-            and (pd.Timestamp(date.today()) - last).days <= SKIP_DAYS):
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and _same_week(last):
         # 2026-12-04 실측: 목요일(12/3) 예약 실행을 GitHub가 24시간 늦게
         # 보냈습니다. 그사이 금요일 아침에 손으로 돌린 주문서(매도·매수 있음)를
         # 늦게 온 예약 실행이 '이미 샀다'로 바뀐 상태 위에서 다시 만들어 빈
-        # 주문서로 덮어썼습니다. 최근 며칠 안에 주문서가 나갔으면 예약 실행은
+        # 주문서로 덮어썼습니다. 이번 주에 주문서가 나갔으면 예약 실행은
         # 건너뜁니다. 손으로 돌리면 그대로 다시 만듭니다.
-        msg = (f"{prof['라벨']} 계좌는 {last:%m/%d}에 주문서가 이미 나가 예약 "
-               f"실행을 건너뜁니다 — 다시 만들려면 손으로 실행하세요.")
+        msg = (f"{prof['라벨']} 계좌는 이번 주({last:%m/%d})에 주문서가 이미 나가 "
+               f"예약 실행을 건너뜁니다 — 다시 만들려면 손으로 실행하세요.")
         log.warning(msg)
         print(f"::notice title=예약 실행 건너뜀 ({prof['key']})::{msg}")
         return 0
@@ -137,6 +148,19 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
     pledged = float(cap_info.get("약정액") or 0.0)
     capital = float(cap_info.get("운용기준") or 0.0) or config.CAPITAL_KRW
     cash = float(cap_info.get("현금") or 0.0)
+    # 이익만 더하는 복리 — 약정액 + 퀀트 매매 수익(>0)까지 배정 기준을 올립니다
+    # (config.COMPOUND_GAINS, portfolio.compound_base).
+    compound_note = ""
+    if cap_info and pledged > 0:
+        try:
+            qp = portfolio.quant_profit(prof)
+        except Exception as e:                 # 복리 계산 실패로 주문서를 막지 않음
+            log.warning("복리: 매매 수익 계산 실패 — 예전 규칙으로 (%s)", e)
+            qp = None
+        capital, compound_note = portfolio.compound_base(
+            cap_info, qp["매매수익"] if qp else None)
+        if compound_note:
+            log.info("복리: %s → 배정 기준 %.0f원", compound_note, capital)
     if cap_info:
         log.info("운용기준 %.0f원 (약정액 %.0f / 평가액 %.0f + 예수금 %.0f = %.0f) · %s",
                  capital, pledged, cap_info.get("평가액", 0), cash, measured,
@@ -197,7 +221,8 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
             {"항목": "계좌 실측 (평가액+예수금)", "값": f"{measured:,.0f}원"},
             {"항목": "배정 기준",
              "값": (f"{capital:,.0f}원 "
-                   + ("(약정액)" if pledged >= measured and pledged > 0
+                   + (f"({compound_note})" if compound_note.startswith("약정액 ")
+                      else "(약정액)" if pledged >= measured and pledged > 0
                       else "(계좌 실측 — 약정액을 넘었습니다)"))},
             {"항목": "종목별 배정액 범위",
              "값": (f"{r['배정액범위'][0]:,}원 ~ {r['배정액범위'][1]:,}원"
