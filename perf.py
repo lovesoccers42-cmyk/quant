@@ -817,6 +817,8 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
 
     out = {"퀀트": _bucket(), "기존": _bucket(), "계좌": _bucket(),
            "시작일": None, "원가미상_매도종목": 0, "원가미상_매도금액": 0.0,
+           # 구분별 — 화면은 퀀트 몫만 보여 줍니다 (2026-12-11 "퀀트 이전꺼는 빼주세요")
+           "원가미상": {"퀀트": [0, 0.0], "기존": [0, 0.0]},
            "오타보정": 0, "가격없음": 0, "종목별": pd.DataFrame()}
     entries = entries if entries is not None else entry_dates(trades, account)
     ff = (px.sort_index().ffill() if px is not None and len(px)
@@ -916,7 +918,8 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
         # 새로 샀는데, 10월 매도 손익이 퀀트로 잡혔습니다.)
         e = entries.get(code)
         side = "퀀트" if (e is not None and (s0 is None or e <= s0)) else "기존"
-        acc = {s: {"실현": 0.0, "평가": 0.0, "매도": 0.0, "거래": False}
+        acc = {s: {"실현": 0.0, "평가": 0.0, "매도": 0.0, "거래": False,
+                   "미상": 0.0}
                for s in ("기존", "퀀트")}
 
         def _handover(day):
@@ -946,6 +949,7 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                 if n_ - avail > 1e-9:
                     unk_q += n_ - avail
                     unk_amt += fp * (n_ - avail)
+                    acc[side]["미상"] += fp * (n_ - avail)
             else:
                 qty += n_
                 cost += fp * n_
@@ -958,6 +962,10 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
         if unk_q > 0:
             out["원가미상_매도종목"] += 1
             out["원가미상_매도금액"] += unk_amt
+            for s_ in ("기존", "퀀트"):
+                if acc[s_]["미상"] > 0:
+                    out["원가미상"][s_][0] += 1
+                    out["원가미상"][s_][1] += acc[s_]["미상"]
 
         cur = last.get(code)
         cur = float(cur) if cur is not None and pd.notna(cur) else float("nan")

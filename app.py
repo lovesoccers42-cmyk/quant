@@ -530,7 +530,7 @@ def _account_perf(acct: str, market: str = "kr") -> dict:
     # 갱신이 되는지 안 되는지 알 수가 없습니다.
     out["pnl"] = perf.position_pnl(trades, hlog, px, acct)
     out["평단"] = perf.cost_basis_return(out["pnl"])
-    # 돈으로 — 매매 수익(퀀트 종목)과 계좌 수익(원래 들고 있던 종목 포함).
+    # 돈으로 — 매매 수익(퀀트로 산 종목만; 퀀트 전 종목 몫은 화면에 안 씀).
     # 원장 체결가로 세므로 거래일이 하루뿐이어도 나옵니다.
     out["돈"] = perf.account_pnl(trades, hlog, acct, px)
     # 체결단가 오타 의심 — 계산은 그날 종가로 대신하지만 원장은 틀린 채라
@@ -671,7 +671,7 @@ _BATTLE_CSS = """
 .qb-row .v.even {color:inherit; font-weight:600;}
 .qb-row .v.even.up {color:var(--up);} .qb-row .v.even.dn {color:var(--dn);}
 .qb-row .lab {text-align:center; font-size:.8rem; color:var(--muted);}
-/* 돈 — 매매 수익 · 계좌 수익. 퍼센트 바로 아래, 원 단위로 크게 */
+/* 돈 — 매매 수익(퀀트 종목). 퍼센트 바로 아래, 원 단위로 크게 */
 .qb-money {margin-top:.75rem; border-top:1px solid var(--line);}
 .qb-mrow {display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
           align-items:start; column-gap:.45rem; padding:.5rem 0 .45rem;}
@@ -882,12 +882,14 @@ def _won_sgn(v, market: str = "kr") -> str:
 
 
 def _money_ok(m) -> bool:
-    return bool(m) and "계좌" in m and m["계좌"]["종목수"] > 0
+    return bool(m) and "퀀트" in m and m["퀀트"]["종목수"] > 0
 
 
 def money_html(d: dict, RS: dict, market: str, *, mini: bool = False) -> str:
-    """스코어보드 안의 '돈' 두 줄 — 매매 수익(퀀트 종목) · 계좌 수익(기존 포함).
+    """스코어보드 안의 '돈' 한 줄 — 매매 수익(퀀트로 산 종목만).
 
+    퀀트 전부터 들고 있던 종목의 손익(예전 '계좌 수익' 줄)은 뺐습니다
+    (2026-12-11 "수익금에 퀀트 이전꺼는 빼주세요").
     퍼센트는 두 사람을 공정하게 겨루는 숫자이고, 이건 '그래서 얼마'입니다.
     계좌 크기가 달라 금액으로는 승패를 가리지 않습니다(굵기 같음).
     종합(market="all")은 원으로 합친 값입니다 (combined_money).
@@ -917,32 +919,21 @@ def money_html(d: dict, RS: dict, market: str, *, mini: bool = False) -> str:
         return (f'실현 {_won_sgn(q["실현"], mk)}<br>'
                 f'평가 {_won_sgn(q["평가"], mk)}')
 
-    def acct_sub(m):
-        o = m["기존"]
-        return (f'기존 종목 {_won_sgn(o["손익"], mk)}' if o["종목수"]
-                else "기존 종목 없음")
-
-    rows = []
-    for key, lab, sub_lab, sub in (("퀀트", "매매 수익", "퀀트 종목", trade_sub),
-                                   ("계좌", "계좌 수익", "기존 종목 포함", acct_sub)):
-        rows.append(f'<div class="qb-mrow">{cell(ka, "a", key, sub)}'
-                    f'<div class="lab">{lab}<small>{sub_lab}</small></div>'
-                    f'{cell(kb, "b", key, sub)}</div>')
-    return f'<div class="qb-money">{"".join(rows)}</div>'
+    row = (f'<div class="qb-mrow">{cell(ka, "a", "퀀트", trade_sub)}'
+           f'<div class="lab">매매 수익<small>퀀트 종목</small></div>'
+           f'{cell(kb, "b", "퀀트", trade_sub)}</div>')
+    return f'<div class="qb-money">{row}</div>'
 
 
 def money_caption(RS: dict) -> str:
-    """돈 두 줄이 무엇을 셌는지 — 화면에서 바로 확인할 수 있게."""
+    """매매 수익이 무엇을 셌는지 — 화면에서 바로 확인할 수 있게."""
     ms = [r.get("돈") for r in RS.values() if _money_ok(r.get("돈"))]
     if not ms:
         return ""
-    days = sorted({pd.Timestamp(m["시작일"]) for m in ms if m.get("시작일") is not None})
-    since = (" · ".join(f"{x:%m/%d}" for x in days) + " 평가액") if days else "시작일 평가액"
     fx = next((m.get("환율") for m in ms if m.get("환율")), None)
     fx_txt = (f" 미국 금액은 최근 환율({fx[0]:,.1f}원)로 바꿔 더했습니다." if fx else "")
     return ("**매매 수익**은 퀀트로 산 종목의 실현손익(판 것)과 평가손익(들고 있는 것)을 "
-            "원장 체결가로 센 금액이고, **계좌 수익**은 원래 들고 계시던 종목까지 "
-            f"더한 금액입니다 — 원래 종목은 매입가를 몰라 {since}를 원가로 봅니다. "
+            "원장 체결가로 센 금액입니다. 퀀트 전부터 들고 계시던 종목은 뺐습니다. "
             "수수료·세금은 빠집니다." + fx_txt)
 
 
@@ -1371,7 +1362,7 @@ def usdkrw(start: str) -> pd.Series:
 
 
 def combined_money(acct: str) -> dict | None:
-    """한 사람의 매매·계좌 수익을 원으로 — 국장 + 미국장(달러 × 최근 환율).
+    """한 사람의 매매 수익을 원으로 — 국장 + 미국장(달러 × 최근 환율).
 
     판 날의 환율이 아니라 **지금 환율**로 바꿉니다. '지금 원화로 치면
     얼마인가'를 보는 숫자라 그렇고, 화면 설명에 환율을 같이 적습니다.
@@ -1838,8 +1829,7 @@ def perf_strip() -> None:
     elif any(r.get("평단") for r in rows):
         bits.append("평단 기준 (시간가중수익률은 거래일 2개부터)")
     if any(_money_ok(r.get("돈")) for r in rows):
-        bits.append("매매 수익 = 퀀트 종목의 실현+평가손익, 계좌 수익 = 원래 "
-                    "들고 있던 종목까지")
+        bits.append("매매 수익 = 퀀트로 산 종목의 실현+평가손익 (퀀트 전 종목 제외)")
     bits.append("자세한 내용은 아래 **성과** 탭 (시장별로 따로 있습니다)")
     st.caption(" · ".join(bits))
     # 왜 오늘 숫자가 안 바뀌었는지를 화면에서 바로 알 수 있게 — 일간 실행은
@@ -2192,7 +2182,7 @@ def render_perf(market: str) -> None:
                 RC[a] = perf.rule_check(r.get("pstate", pd.DataFrame()),
                                         r.get("trades", pd.DataFrame()), a,
                                         sector_map=smap)
-                # 돈 — 원장 체결가로 센 매매 수익(퀀트)·계좌 수익(기존 포함).
+                # 돈 — 원장 체결가로 센 매매 수익(퀀트로 산 종목만).
                 # 예수금을 몰라도, 보유목록이 늦게 올라와도 흔들리지 않고,
                 # 팔아서 끝난 종목의 실현손익까지 셉니다 (perf.account_pnl).
                 MN[a] = r.get("돈") or {}
@@ -2237,10 +2227,6 @@ def render_perf(market: str) -> None:
             row("매매 수익 (퀀트 종목)", lambda a: _mn(a, "퀀트"))
             row("└ 실현 (판 종목)", lambda a: _mn(a, "퀀트", "실현"))
             row("└ 평가 (들고 있는 종목)", lambda a: _mn(a, "퀀트", "평가"))
-            row("계좌 수익 (기존 종목 포함)", lambda a: _mn(a, "계좌"))
-            row("└ 기존 종목 손익", lambda a: (
-                _mn(a, "기존") if (MN.get(a) or {}).get("기존", {}).get("종목수")
-                else "없음"))
             row("참고: 보유 전체", lambda a: (
                 _pct(RS[a]["수익률_전체"]) if RS[a].get("수익률_전체") is not None
                 else "–"))
@@ -2264,10 +2250,12 @@ def render_perf(market: str) -> None:
             # 예수금을 기록하지 않기로 했으므로(config.TRACK_CASH) 금액은
             # 원장의 매입가·매도가로 셉니다. 비율은 위의 시간가중수익률을
             # 그대로 쓰고, 여기서 새 분모를 지어내지 않습니다.
-            row("원가 모르는 매도", lambda a: (
-                f"{MN[a]['원가미상_매도종목']}종목 "
-                f"({_m(MN[a]['원가미상_매도금액'])})"
-                if (MN.get(a) or {}).get("원가미상_매도종목") else "없음"))
+            # 퀀트 종목 몫만 — 퀀트 전 종목의 정리 매도는 셈하지 않습니다.
+            def _unk_q(a):
+                n, amt = ((MN.get(a) or {}).get("원가미상") or {}).get("퀀트", (0, 0.0))
+                return f"{n}종목 ({_m(amt)})" if n else "없음"
+
+            row("원가 모르는 매도 (퀀트 종목)", _unk_q)
             row("이긴 종목", lambda a: (
                 f"{int((PNL[a]['손익'] > 0).sum())} / "
                 f"{int(PNL[a]['손익'].notna().sum())}"
@@ -2391,36 +2379,35 @@ def render_perf(market: str) -> None:
                                    file_name=f"pnl_{market}_{tag}.csv",
                                    mime="text/csv", key=f"dl_pnl_{market}")
 
-            # ── 4.5 종목별 매매·계좌 손익 — 팔아서 끝난 종목까지 ─────
+            # ── 4.5 종목별 매매 손익 — 팔아서 끝난 종목까지 ─────
             # 위 표는 **지금 들고 있는** 종목만입니다. 팔고 나간 종목의
-            # 실현손익은 거기 안 들어갑니다. 이 표가 맨 위 '매매 수익'·
-            # '계좌 수익'의 내역이고, 구분별로 더하면 그 두 숫자가 됩니다.
-            st.subheader("종목별 매매·계좌 손익 (팔린 종목 포함)")
+            # 실현손익은 거기 안 들어갑니다. 이 표가 맨 위 '매매 수익'의
+            # 내역이고, 손익 칸을 더하면 그 숫자가 됩니다. 퀀트 전부터 들고
+            # 있던 종목은 뺍니다 (2026-12-11 "퀀트 이전꺼는 빼주세요").
+            st.subheader("종목별 매매 손익 (퀀트 종목 · 팔린 종목 포함)")
             lframes = []
             for a in RS:
                 d = (MN.get(a) or {}).get("종목별", pd.DataFrame())
                 if d is not None and len(d):
-                    d = d.copy()
-                    d.insert(0, "계좌", LBL[a])
-                    lframes.append(d)
+                    d = d[d["구분"] == "퀀트"].copy()
+                    if len(d):
+                        d.insert(0, "계좌", LBL[a])
+                        lframes.append(d)
             if not lframes:
-                st.caption("원장에 체결 기록이 아직 없습니다.")
+                st.caption("퀀트로 산 종목의 체결 기록이 아직 없습니다.")
             else:
                 alll = pd.concat(lframes, ignore_index=True)
-                _unk = sum((MN.get(a) or {}).get("원가미상_매도종목", 0) for a in RS)
-                _unka = sum((MN.get(a) or {}).get("원가미상_매도금액", 0.0) for a in RS)
+                _uq = [((MN.get(a) or {}).get("원가미상") or {}).get("퀀트", (0, 0.0))
+                       for a in RS]
+                _unk, _unka = sum(int(n) for n, _ in _uq), sum(float(x) for _, x in _uq)
                 if _unk:
                     st.info(
-                        f"판 종목 중 {_unk}종목({_m(_unka)})은 첫 보유목록에도 "
-                        "원장 매수에도 없어 원가를 모릅니다. 손익을 추정해 "
-                        "채우지 않고 뺐습니다.")
-                _side = st.radio("구분", ["전체", "퀀트 종목", "기존 종목"],
-                                 horizontal=True, key=f"lpnl_side_{market}")
-                lview = alll if _side == "전체" else \
-                    alll[alll["구분"] == _side.split(" ")[0]]
-                lshow = lview[["계좌", "구분", "종목코드", "종목명", "상태",
-                               "보유수량", "평단", "현재가", "실현손익",
-                               "미실현손익", "손익", "매도금액"]].copy()
+                        f"퀀트 종목 중 {_unk}종목은 원장에 적힌 매수보다 많이 "
+                        f"팔렸습니다({_m(_unka)}). 그만큼은 원가를 몰라 손익에서 "
+                        "뺐습니다 — 체결내역이 빠진 주가 있는지 확인해 주세요.")
+                lshow = alll[["계좌", "종목코드", "종목명", "상태",
+                              "보유수량", "평단", "현재가", "실현손익",
+                              "미실현손익", "손익", "매도금액"]].copy()
                 _ldp = 0 if market == "kr" else 2
                 for c in ("평단", "현재가", "실현손익", "미실현손익", "손익",
                           "매도금액"):
@@ -2429,16 +2416,16 @@ def render_perf(market: str) -> None:
                 lshow["보유수량"] = lshow["보유수량"].map(
                     lambda v: f"{v:,.0f}" if pd.notna(v) and v > 0 else "–")
                 st.dataframe(lshow, use_container_width=True, hide_index=True)
-                st.download_button("종목별 손익 CSV (판 종목 포함)", to_csv(alll),
+                st.download_button("종목별 손익 CSV (판 종목 포함)",
+                                   to_csv(alll.drop(columns=["구분"])),
                                    file_name=f"ledger_pnl_{market}_{tag}.csv",
                                    mime="text/csv",
                                    key=f"dl_lpnl_{market}")
                 st.caption("실현손익은 (매도가 − 평단) × 매도수량, 미실현손익은 "
-                           "(현재가 − 평단) × 보유수량입니다. 퀀트 종목의 평단은 "
-                           "원장 체결가로, 원래 들고 계시던 종목은 첫 보유목록 날의 "
-                           "평가액으로 잡습니다. 원래 종목을 퀀트가 나중에 새로 "
-                           "샀다면 그 주문일 종가로 넘겨받고(상태 '넘김'), 그 "
-                           "뒤로는 퀀트 종목입니다. 수수료·거래세는 빠집니다.")
+                           "(현재가 − 평단) × 보유수량이고 평단은 원장 체결가입니다. "
+                           "퀀트 전부터 들고 계시던 종목은 뺐습니다 — 그 종목을 "
+                           "퀀트가 나중에 새로 샀다면 그 주문일 종가부터 셉니다. "
+                           "수수료·거래세는 빠집니다.")
 
             # ── 5. 규칙 준수 ──────────────────────────────────
             st.subheader("규칙 준수")

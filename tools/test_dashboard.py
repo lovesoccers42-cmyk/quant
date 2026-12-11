@@ -462,13 +462,13 @@ else:
             _mm = perf.account_pnl(_trades, pd.DataFrame(_hl), _a, _pxp)
             got_q = str(summ.loc["매매 수익 (퀀트 종목)", _n]) \
                 if "매매 수익 (퀀트 종목)" in summ.index else None
-            got_a = str(summ.loc["계좌 수익 (기존 종목 포함)", _n]) \
-                if "계좌 수익 (기존 종목 포함)" in summ.index else None
             check(got_q == _ws(_mm["퀀트"]["손익"]),
                   f"{_n} 매매 수익 = {got_q} (원장으로 직접 {_ws(_mm['퀀트']['손익'])})")
-            _jo = "은" if (ord(_n[-1]) - 0xAC00) % 28 else "는"
-            check(got_a == got_q,
-                  f"{_n}{_jo} 원래 종목이 없어 계좌 수익 = 매매 수익 ({got_a})")
+        # 퀀트 전부터 들고 있던 종목의 손익은 화면에 안 씁니다
+        # (2026-12-11 "수익금에 퀀트 이전꺼는 빼주세요").
+        check(not any("계좌 수익" in str(i) or "기존 종목" in str(i)
+                      for i in summ.index),
+              "퀀트 전 종목이 섞인 금액 줄(계좌 수익·기존 종목)이 없음")
         check("합계 손익 (보유분)" not in summ.index
               and "손익 합계 (원장)" not in summ.index,
               "범위가 다른 예전 금액 줄은 빠짐 (금액이 두 벌로 보이지 않게)")
@@ -490,10 +490,11 @@ else:
     # f-string 안에 역슬래시를 쓰면 3.11(Actions)에서 문법 오류입니다 —
     # 로컬 3.13에서는 통과해서 못 잡았습니다 (2026-12-10 데이터 관리 실패).
     n_money = md.count('class="qb-money"')
-    check(n_money >= 2 and "매매 수익" in md and "계좌 수익" in md,
-          f"스코어보드에 금액 두 줄 — 맨 위 띠와 성과 탭 ({n_money}곳)")
+    check(n_money >= 2 and "매매 수익" in md and "계좌 수익" not in md,
+          f"스코어보드에 매매 수익 한 줄 — 맨 위 띠와 성과 탭 ({n_money}곳), "
+          "퀀트 전 종목이 섞인 '계좌 수익'은 없음")
     caps = " ".join(c.value for c in at2.caption)
-    check("원래 종목은 매입가를 몰라" in caps,
+    check("퀀트 전부터 들고 계시던 종목은 뺐습니다" in caps,
           "금액이 무엇을 셌는지 화면에 설명이 붙음")
     check("지수보다" not in md,
           "평단끼리 겨룰 때는 '지수보다'(시간가중 전용 비교)를 띄우지 않음")
