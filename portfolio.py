@@ -1425,6 +1425,14 @@ def _ramp(r, 약정: float, today: date | None = None) -> dict:
     return out
 
 
+def _corp_wait(day: pd.Timestamp):
+    """config.KOR_CORP_ACTIONS 중 day가 권리락~신주상장 사이인 것들."""
+    import perf
+    for c, f, ex, new in perf._ca_items(getattr(config, "KOR_CORP_ACTIONS", {})):
+        if ex <= pd.Timestamp(day).normalize() < new:
+            yield c, f, ex, new
+
+
 def quant_profit(prof: dict) -> dict | None:
     """퀀트 매매 수익(실현+평가) — 대시보드 '매매 수익'과 **같은 셈**입니다.
 
@@ -1468,6 +1476,10 @@ def quant_profit(prof: dict) -> dict | None:
     px = perf.price_pivot(price, codes)
     if px.empty:
         return None
+    if not us:                                   # 무상증자·분할 — 대시보드와 같게
+        _ca = getattr(config, "KOR_CORP_ACTIONS", {})
+        trades, hlog = perf.apply_corp_actions(trades, hlog, _ca)
+        px = perf.normalize_prices(px, _ca)
     m = perf.account_pnl(trades, hlog, acct, px)
     q = m["퀀트"]
     if not q["종목수"]:
@@ -1680,6 +1692,20 @@ def resync(holdings, *, cash: float = 0.0, tranches: int = 4,
     # 숫자를 그대로 받아 둡니다. 일별 평가액과 교차검증에 씁니다.
     qty = {c: (float(q) if pd.notna(q) else np.nan)
            for c, q in zip(got["종목코드"], got.get("수량", pd.Series(dtype=float)))}
+    # 보유 기록(holdings_log)에는 증권사 숫자를 그대로 남깁니다.
+    raw_have, raw_qty = dict(have), dict(qty)
+    # 무상증자·분할의 새 주식이 아직 안 들어온 기간(권리락~신주상장)은
+    # 계좌에 1/배수만 보입니다. 그대로 기준금액에 넣으면 주문서가 목표의
+    # 1/3로 보고 비중확대를 냅니다 (2026-12-21 슈피겐코리아: 30만 목표에
+    # 11.6만으로 보여 14주를 더 사라고 했을 것). 새 주식까지 쳐서 맞춥니다.
+    if not str(table).startswith("us_"):
+        for c, f, ex, new in _corp_wait(pd.Timestamp(today)):
+            if c in have:
+                have[c] = float(have[c]) * f
+                if pd.notna(qty.get(c, np.nan)):
+                    qty[c] = float(qty[c]) * f
+                log.info("재동기화: %s 새 주식 입고 전(%s 상장) — 평가금액·수량 ×%g",
+                         c, f"{new:%m/%d}", f)
 
     st = state.copy()
     # 미매수(기준금액 0 — 분할 진입에서 '배정만 했고 아직 안 산' 종목)는
@@ -1717,7 +1743,7 @@ def resync(holdings, *, cash: float = 0.0, tranches: int = 4,
     st["편입일"] = pd.to_datetime(st["편입일"])
     _write(table, st)
 
-    평가액 = float(got["평가금액"].sum())
+    평가액 = float(sum(have.values()))
     현금 = max(0.0, float(cash))
     총자본 = 평가액 + 현금
     # upsert입니다(write 아님). write면 한 줄로 덮어써서 지난 총자본이
@@ -1746,8 +1772,8 @@ def resync(holdings, *, cash: float = 0.0, tranches: int = 4,
         {"기준일": pd.Timestamp(today),
          "계좌": "alt" if capital_table.endswith("_alt") else "main",
          "종목코드": c, "종목명": names.get(c, ""), "평가금액": float(v),
-         "수량": qty.get(c, np.nan)}
-        for c, v in have.items()]))
+         "수량": raw_qty.get(c, np.nan)}
+        for c, v in raw_have.items()]))
 
     by = st.groupby("등분")["기준금액"].sum()
     log.info("재동기화 — 보유 %d종목 평가액 %.0f · 현금 %.0f · 총자본 %.0f",

@@ -1366,6 +1366,51 @@ check(portfolio.quant_profit({"key": "nobody", "trades_table": "kor_trades_cq",
       "원장에 없는 계좌는 None (예전 규칙으로)")
 config.COMPOUND_SHARE = _share0
 
+# ── 무상증자 새 주식 입고 전 — 주문서가 비중확대를 내지 않는가 (2026-12-21) ──
+# 슈피겐코리아 1:2 무상증자: 권리락 12/14 ~ 새 주식 상장 1/8 사이 보유목록은
+# 9주·115,830원으로 보입니다(실제 몫은 27주). 그대로 기준금액에 넣으면 목표
+# 30만의 1/3로 보여 다음 차례에 14주를 더 사라고 합니다.
+print("\n[무상증자 — 새 주식 입고 전 보유목록을 기준금액에 ×3으로]")
+ST9, CP9 = "kor_portfolio_alt", "kor_capital_alt"
+store.write(ST9, pd.DataFrame([
+    {"종목코드": "192440", "등분": 1, "편입일": pd.Timestamp("2026-12-04"),
+     "기준금액": 310_500.0, "종목명": "슈피겐코리아", "섹터": ""},
+    {"종목코드": "005930", "등분": 1, "편입일": pd.Timestamp("2026-12-04"),
+     "기준금액": 300_000.0, "종목명": "삼성전자", "섹터": ""}]))
+store.write(CP9, pd.DataFrame(columns=list(store.SCHEMAS["kor_capital"])))
+_h9 = pd.DataFrame({"종목코드": ["192440", "005930"], "종목명": ["슈피겐코리아", "삼성전자"],
+                    "평가금액": [115_830.0, 301_000.0], "수량": [9.0, 3.0]})
+portfolio.resync(_h9, today=date(2026, 12, 20), table=ST9, capital_table=CP9)
+_s9 = store.read(ST9).set_index("종목코드")
+check(abs(_s9.loc["192440", "기준금액"] - 347_490) < 1e-6 and _s9.loc["192440", "수량"] == 27,
+      f"입고 전 슈피겐코리아 기준금액 115,830 → 347,490 (27주) "
+      f"({_s9.loc['192440', '기준금액']:,.0f}, {_s9.loc['192440', '수량']:g}주)")
+check(abs(_s9.loc["005930", "기준금액"] - 301_000) < 1e-6, "다른 종목은 그대로")
+_hl9 = store.read("kor_holdings_log")
+_hl9 = _hl9[(_hl9["종목코드"] == "192440") & (pd.to_datetime(_hl9["기준일"]) == pd.Timestamp("2026-12-20"))]
+check(len(_hl9) == 1 and float(_hl9.iloc[0]["평가금액"]) == 115_830 and float(_hl9.iloc[0]["수량"]) == 9,
+      "보유 기록에는 증권사 숫자 그대로 (9주 · 115,830)")
+portfolio.resync(_h9.assign(평가금액=[348_300.0, 301_000.0], 수량=[27.0, 3.0]),
+                 today=date(2027, 1, 9), table=ST9, capital_table=CP9)
+check(abs(store.read(ST9).set_index("종목코드").loc["192440", "기준금액"] - 348_300) < 1e-6,
+      "새 주식이 들어온 뒤(1/9)에는 보유목록 그대로")
+
+# ── 수정주가 이음매 찾기 (2026-12-21) ────────────────────────────────
+# 일간 실행은 10일만 다시 받아, 네이버가 과거를 수정주가로 고치면 그 앞은 옛
+# 기준으로 남습니다. 가격제한폭(±30%)을 넘는 하루 변화로 찾아 다시 받습니다.
+print("\n[수정주가 이음매 — 가격제한폭을 넘는 하루 변화를 찾는가]")
+import kor_price  # noqa: E402
+_dd = pd.bdate_range("2026-11-25", "2026-12-18")
+store.write("kor_price", pd.DataFrame(
+    [{"날짜": d, "시가": v, "고가": v, "저가": v, "종가": v, "거래량": 1.0, "종목코드": c}
+     for d in _dd
+     for c, v in (("192440", 34_000.0 if d <= pd.Timestamp("2026-12-04") else 11_700.0),
+                  ("005930", 50_000.0 * (1.29 if d >= pd.Timestamp("2026-12-10") else 1.0)))]))
+_br = kor_price.find_breaks(today=date(2026, 12, 21))
+check(_br == ["192440"], f"−66% 이음매는 잡고 +29%(제한폭 안)는 안 잡음 ({_br})")
+check(kor_price.find_breaks(today=date(2027, 2, 1)) == [],
+      "오래된 이음매(최근 30일 밖)는 매일 다시 받지 않음")
+
 shutil.rmtree(TMP, ignore_errors=True)
 
 if fails:

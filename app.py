@@ -128,6 +128,32 @@ def fresh_perf():
     return _p
 
 
+def corp_actions() -> dict:
+    """config.KOR_CORP_ACTIONS — 무상증자·분할·병합 목록 (바뀌면 다시 읽음).
+
+    fresh_perf와 같은 이유로 파일 수정 시각이 바뀌면 다시 읽습니다. config를
+    못 읽으면 빈 목록 — 대시보드가 이것 때문에 멈추지는 않습니다.
+    """
+    import importlib
+    import os
+    try:
+        import config as _c
+        mt = os.path.getmtime(_c.__file__)
+        if st.session_state.get("_config_mtime") != mt:
+            _c = importlib.reload(_c)
+            st.session_state["_config_mtime"] = mt
+        return dict(getattr(_c, "KOR_CORP_ACTIONS", {}) or {})
+    except Exception as e:                       # 조용히 빠지면 -62.8%가 되살아납니다
+        if not _CA_WARN:
+            _CA_WARN.append(1)
+            st.caption(f"⚠️ 무상증자·분할 목록(config.py)을 읽지 못해 해당 종목 수익률이 "
+                       f"틀릴 수 있습니다 — {type(e).__name__}: {e}")
+        return {}
+
+
+_CA_WARN: list = []                              # 한 번 그릴 때 경고 한 번만
+
+
 def cfg(key: str, default: str = "") -> str:
     try:
         return str(st.secrets[key])
@@ -504,6 +530,13 @@ def _account_perf(acct: str, market: str = "kr") -> dict:
     out["주가기준일"] = pd.to_datetime(price["날짜"]).max()
 
     px = perf.price_pivot(price, codes)
+    # 무상증자·분할·병합 — 체결·보유목록·주가를 한 기준(수정주가)으로
+    # (config.KOR_CORP_ACTIONS; 2026-12-21 슈피겐코리아 1:2 무상증자).
+    if market == "kr":
+        _ca = corp_actions()
+        trades, hlog = perf.apply_corp_actions(trades, hlog, _ca)
+        px = perf.normalize_prices(px, _ca)
+        out.update({"trades": trades, "hlog": hlog})
     pos = perf.positions_timeline(hlog, acct, px)
     value = perf.daily_value(pos, px)
     # 현금흐름을 평가액 곡선과 같은 시계에 올립니다.
@@ -528,11 +561,14 @@ def _account_perf(acct: str, market: str = "kr") -> dict:
     # 평단 기준 수익률 — TWR은 거래일이 둘 있어야 나오지만 이건 첫날부터
     # 나오고 주가가 갱신될 때마다 바뀝니다. 첫 주에 화면이 '–'만 띄우면
     # 갱신이 되는지 안 되는지 알 수가 없습니다.
-    out["pnl"] = perf.position_pnl(trades, hlog, px, acct)
-    out["평단"] = perf.cost_basis_return(out["pnl"])
     # 돈으로 — 매매 수익(퀀트로 산 종목만; 퀀트 전 종목 몫은 화면에 안 씀).
-    # 원장 체결가로 세므로 거래일이 하루뿐이어도 나옵니다.
+    # 체결가로 세되 수량은 보유목록을 따릅니다 (보유목록이 가장 정확 —
+    # 증권사 앱과 종목마다 맞춰 보고 올리는 파일, 2026-12-20).
     out["돈"] = perf.account_pnl(trades, hlog, acct, px)
+    # 종목별 손익·아픈 손가락의 평단도 같은 이동평균을 씁니다 (퀀트 종목).
+    out["pnl"] = perf.position_pnl(trades, hlog, px, acct,
+                                   avg_override=perf.quant_avg_cost(out["돈"]))
+    out["평단"] = perf.cost_basis_return(out["pnl"])
     # 체결단가 오타 의심 — 계산은 그날 종가로 대신하지만 원장은 틀린 채라
     # 화면에 띄워 고쳐 올리게 합니다 (fill_typo_warning).
     out["오타의심"] = perf.suspect_fills(trades, acct, px)
@@ -1760,6 +1796,34 @@ def fill_typo_warning(rows) -> None:
         "데이터 관리를 돌리면 고쳐집니다. 이미 들어간 다른 체결은 그대로 둡니다.")
 
 
+def holdings_fix_note(RS: dict, LBL: dict, market: str) -> None:
+    """보유목록에 맞춰 고친 수량 — 접어 둔 목록으로만 보여 줍니다.
+
+    체결 줄과 보유목록이 다르면 보유목록 수량을 따르고, 차이는 그날 종가로
+    사고판 것으로 셉니다(perf.account_pnl). 계산은 이미 맞춰져 있으니 경고가
+    아니라 기록입니다. 퀀트 전 종목은 빼고 퀀트 종목만 적습니다.
+    """
+    rows = []
+    for a, r in RS.items():
+        for f in (r.get("돈") or {}).get("보유맞춤", []) or []:
+            if f.get("구분") != "퀀트":
+                continue
+            rows.append({"계좌": LBL.get(a, a), "날짜": f"{pd.Timestamp(f['날짜']):%m/%d}",
+                         "종목코드": f["종목코드"], "종목명": f["종목명"],
+                         "체결 기록대로면": f"{f['원장수량']:,.0f}주",
+                         "보유목록": f"{f['보유수량']:,.0f}주",
+                         "맞춘 수량": f"{f['차이']:+,.0f}주",
+                         "그날 종가": (f"${f['종가']:,.2f}" if market == "us"
+                                    else f"{f['종가']:,.0f}원")})
+    if not rows:
+        return
+    with st.expander(f"보유목록에 맞춰 고친 수량 {len(rows)}건 — 계산에 이미 반영됨"):
+        st.caption("체결내역과 보유목록이 다른 곳은 보유목록(증권사 앱과 대조한 수량)을 "
+                   "따르고, 차이만큼은 그날 종가로 사고판 것으로 셉니다. 그래서 "
+                   "틀린 체결 줄이 손익을 만들거나 지우지 않습니다.")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
 def perf_strip() -> None:
     """화면 맨 위 — 계좌 수익률. 제일 먼저 보고 싶은 숫자입니다.
 
@@ -2159,6 +2223,7 @@ def render_perf(market: str) -> None:
                     st.error(f"{LBL[a]}({MK}) — 주가 데이터를 받지 "
                              f"못했습니다. {P['price_hint']}")
             fill_typo_warning(list(RS.values()))
+            holdings_fix_note(RS, LBL, market)
 
             # 종목별 손익·규칙 준수를 미리 계산해 요약 표에 같이 올립니다
             PNL, RC = {}, {}

@@ -535,8 +535,99 @@ def latest_names(account: str, *tables: pd.DataFrame) -> dict:
         return {}
     x = pd.concat(parts, ignore_index=True)
     x = x[~x["n"].isin(["", "nan", "None", "<NA>"])]
+    # 종목명 칸에 코드가 들어간 줄은 이름이 아닙니다 (10/30 원장의 우리산업홀딩스가
+    # '072470'으로 적혀 화면에 코드가 떴습니다 — 2026-12-21 실측).
+    x = x[~x["n"].str.fullmatch(r"[0-9A-Za-z]?\d{5,6}")]
     x = x.sort_values("d", kind="stable", na_position="first")
     return x.groupby("c")["n"].last().to_dict()
+
+
+# ── 무상증자·분할·병합 (config.KOR_CORP_ACTIONS) ───────────────────
+def _ca_items(actions: dict | None):
+    for code, a in (actions or {}).items():
+        try:
+            f = float(a["배수"])
+            ex = pd.Timestamp(a["권리락"]).normalize()
+            new = pd.Timestamp(a.get("신주상장") or a["권리락"]).normalize()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if f > 0 and abs(f - 1) > 1e-9:
+            yield str(code).zfill(6) if str(code).isdigit() else str(code), f, ex, new
+
+
+def apply_corp_actions(trades: pd.DataFrame, holdings_log: pd.DataFrame,
+                       actions: dict | None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """체결·보유목록을 수정주가와 같은 기준으로 (원본은 그대로, 사본을 돌려줌).
+
+      권리락 전 체결      수량 ×배수, 가격 ÷배수
+      권리락 전 보유목록   수량 ×배수 (평가금액은 그대로 — 그때 가격 그대로라 맞음)
+      권리락~신주상장     수량 ×배수, 평가금액 ×배수 (새 주식이 아직 안 들어옴)
+      신주상장 뒤         그대로
+    날짜는 체결일(없으면 기준일)·보유목록 기준일로 봅니다.
+    """
+    items = list(_ca_items(actions))
+    if not items:
+        return trades, holdings_log
+    t = trades.copy() if trades is not None else trades
+    h = holdings_log.copy() if holdings_log is not None else holdings_log
+    if t is not None and len(t):
+        codes = _code6(t["종목코드"])
+        day = pd.to_datetime(t["기준일"], errors="coerce")
+        if "체결일" in t.columns:
+            day = pd.to_datetime(t["체결일"], errors="coerce").fillna(day)
+        day = day.dt.normalize()
+        for c, f, ex, _ in items:
+            m = (codes == c) & (day < ex)
+            if not m.any():
+                continue
+            for col in ("체결가", "주가"):
+                if col in t.columns:
+                    t.loc[m, col] = pd.to_numeric(t.loc[m, col], errors="coerce") / f
+            for col in ("체결수량", "수량"):
+                if col in t.columns:
+                    t.loc[m, col] = pd.to_numeric(t.loc[m, col], errors="coerce") * f
+    if h is not None and len(h):
+        codes = _code6(h["종목코드"])
+        day = pd.to_datetime(h["기준일"], errors="coerce").dt.normalize()
+        for c, f, ex, new in items:
+            pre = (codes == c) & (day < ex)
+            wait = (codes == c) & (day >= ex) & (day < new)
+            if "수량" in h.columns:
+                h.loc[pre | wait, "수량"] = pd.to_numeric(h.loc[pre | wait, "수량"],
+                                                         errors="coerce") * f
+            if "평가금액" in h.columns:
+                h.loc[wait, "평가금액"] = pd.to_numeric(h.loc[wait, "평가금액"],
+                                                     errors="coerce") * f
+    return t, h
+
+
+def normalize_prices(px: pd.DataFrame, actions: dict | None) -> pd.DataFrame:
+    """등록된 종목의 주가표에서 권리락 전 '옛 기준' 구간을 수정주가로 맞춥니다.
+
+    일간 실행이 최근 10일만 다시 받아 생긴 이음매(kor_price.repair_breaks가
+    다음 실행에서 고침)든, 주가가 처음부터 수정 전 값이든, 권리락 전 어디에서
+    배수만큼 뛰는 곳이 있으면 그 앞을 ÷배수 합니다. 이미 한 기준이면 그대로.
+    """
+    items = list(_ca_items(actions))
+    if px is None or px.empty or not items:
+        return px
+    out = px.copy()
+    for c, f, ex, _ in items:
+        if c not in out.columns:
+            continue
+        s = out[c].dropna()
+        if s.empty:
+            continue
+        # 권리락 전 마지막 날 + 권리락 첫날까지 보고, 이웃한 두 날 사이 배수만큼 뛴 곳
+        upto = s[s.index <= s.index[s.index >= ex].min()] if (s.index >= ex).any() else s
+        ratio = upto / upto.shift(-1)
+        lo, hi = (f ** 0.5, None) if f > 1 else (None, f ** 0.5)
+        jump = ratio[ratio > lo] if lo else ratio[ratio < hi]
+        jump = jump[(jump.index < ex) & (jump.index >= ex - pd.Timedelta(days=60))]
+        if len(jump):
+            cut = jump.index.max()
+            out.loc[out.index <= cut, c] = out.loc[out.index <= cut, c] / f
+    return out
 
 
 def _fill_ref_close(t: pd.DataFrame, px: pd.DataFrame | None) -> pd.Series:
@@ -595,12 +686,30 @@ def suspect_fills(trades: pd.DataFrame, account: str,
     return out[cols].sort_values("기준일").reset_index(drop=True)
 
 
+def quant_avg_cost(money: dict | None) -> dict:
+    """account_pnl 결과에서 지금 들고 있는 **퀀트 종목**의 평단 (이동평균).
+
+    증권사처럼 살 때만 평단이 바뀌고 팔 때는 그대로인 방식이고, 수량은
+    보유목록에 맞춰져 있습니다. position_pnl에 넘겨 '종목별 손익'·'아픈
+    손가락'의 평단으로 씁니다 (2026-12-20: 판 뒤 다시 산 종목이 옛 매수까지
+    섞여 효성 134,150원 — 실제 지금 1주는 149,600원).
+    """
+    df = (money or {}).get("종목별")
+    if df is None or not len(df):
+        return {}
+    h = df[(df["구분"] == "퀀트") & (df["보유수량"] > 0) & df["평단"].notna()]
+    return {str(c): float(v) for c, v in zip(h["종목코드"], h["평단"])}
+
+
 def position_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame,
                  px: pd.DataFrame, account: str, *,
-                 cost_basis: pd.Series | None = None) -> pd.DataFrame:
+                 cost_basis: pd.Series | None = None,
+                 avg_override: dict | None = None) -> pd.DataFrame:
     """지금 들고 있는 종목의 평단·현재가·손익.
 
-    평단은 원장의 체결 기록에서 계산합니다. 원장이 생기기 전부터 들고 있던
+    평단은 원장의 체결 기록에서 계산합니다. avg_override(종목코드 → 평단)를
+    주면 그 종목은 그걸 씁니다 — 퀀트 종목은 quant_avg_cost로 보유목록에
+    맞춘 이동평균을 넘깁니다. 원장이 생기기 전부터 들고 있던
     종목은 체결 기록이 없어 평단을 알 수 없습니다 — cost_basis(종목코드 →
     매입단가)를 주면 그걸 씁니다. 둘 다 없으면 '원가미상'으로 남기고 손익을
     비웁니다. 모르는 값을 0이나 현재가로 채우면 전체 손익이 조용히 틀립니다.
@@ -634,6 +743,9 @@ def position_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame,
             g = b.groupby("_코드")[["_금액", "_수량"]].sum()
             avg = (g["_금액"] / g["_수량"]).to_dict()
 
+    if avg_override:
+        avg.update({str(k): float(v) for k, v in avg_override.items()
+                    if v is not None and np.isfinite(v)})
     last = px.ffill().iloc[-1] if len(px) else pd.Series(dtype="float64")
     names = latest_names(account, holdings_log, trades)
 
@@ -876,6 +988,22 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                 start[r["_c"]] = (float(q), float(v) / float(q))
     out["시작일"] = s0
 
+    # ── 보유목록 = 수량의 기준 (2026-12-20 결정) ──
+    # 보유목록은 증권사 앱과 종목마다 맞춰 보고 올리는 파일이라 수량은 이게
+    # 가장 정확합니다. 체결내역은 '얼마에'만 알려 줍니다. 원장으로 굴린
+    # 수량이 그날 보유목록과 다르면 차이만큼을 그날 종가로 사고판 것으로
+    # 맞춥니다 — 빠지거나 잘못 들어간 체결 줄이 손익을 지어내지 못합니다.
+    # (실측: 은진 헥토이노베이션 '매도 7주' 체결 뒤에도 보유 7주,
+    #  상수 한양이엔지 '매수 3주' 체결인데 보유는 계속 10주.)
+    snaps: dict[pd.Timestamp, dict[str, float]] = {}
+    out["보유맞춤"] = []
+    if holdings_log is not None and not holdings_log.empty and s0 is not None:
+        for d_, g_ in hl[hl["_d"] > s0].groupby("_d"):
+            qd: dict[str, float] = {}
+            for c_, q_ in zip(g_["_c"], pd.to_numeric(g_.get("수량"), errors="coerce")):
+                qd[c_] = qd.get(c_, 0.0) + (float(q_) if pd.notna(q_) else np.nan)
+            snaps[pd.Timestamp(d_)] = qd
+
     # ── 체결 ──
     fills = pd.DataFrame(columns=["c", "d", "q", "p", "sell"])
     if trades is not None and not trades.empty:
@@ -905,8 +1033,9 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
 
     names.update(latest_names(account, holdings_log, trades))
 
+    snap_codes = set().union(*[set(v) for v in snaps.values()]) if snaps else set()
     rows = []
-    for code in sorted(set(start) | set(fills["c"])):
+    for code in sorted(set(start) | set(fills["c"]) | snap_codes):
         g = fills[fills["c"] == code]
         before = g[g["d"] <= s0] if s0 is not None else g.iloc[0:0]
         after = g[g["d"] > s0] if s0 is not None else g
@@ -950,10 +1079,42 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                     cost = c_e * qty
 
         unk_q = unk_amt = 0.0
-        for _, f in after.iterrows():
-            if side == "기존" and e is not None and f["d"] >= e:
+        # 같은 날은 체결 먼저, 그다음 보유목록 (보유목록은 그날 거래 뒤 모습)
+        events = [(pd.Timestamp(f["d"]), 0, f) for _, f in after.iterrows()]
+        events += [(d_, 1, qd.get(code, 0.0)) for d_, qd in snaps.items()]
+        events.sort(key=lambda x: (x[0], x[1]))
+        for day, kind_, ev in events:
+            if side == "기존" and e is not None and day >= e:
                 _handover(e)
                 side = "퀀트"
+            if kind_ == 1:                               # 보유목록 맞춤
+                target = ev
+                if not np.isfinite(target):
+                    continue                             # 수량 칸이 없던 날
+                gap = target - qty
+                if abs(gap) < 1e-6:
+                    continue
+                px_d = _close(code, day)
+                if not px_d:
+                    continue
+                if gap > 0:
+                    cost += gap * px_d
+                else:
+                    n_ = -gap
+                    avg = cost / qty if qty > 0 else px_d
+                    acc[side]["실현"] += (px_d - avg) * n_
+                    acc[side]["매도"] += px_d * n_
+                    cost -= avg * n_
+                acc[side]["거래"] = True
+                out["보유맞춤"].append({"종목코드": code, "종목명": names.get(code, ""),
+                                     "구분": side, "날짜": day,
+                                     "원장수량": qty, "보유수량": target,
+                                     "차이": gap, "종가": px_d})
+                qty = target
+                if qty < 1e-9:
+                    qty, cost = 0.0, 0.0
+                continue
+            f = ev
             n_, fp = float(f["q"]), _fix(code, float(f["p"]), f["d"])
             if f["sell"]:
                 avail = min(n_, qty)
@@ -1078,7 +1239,24 @@ def rule_check(state: pd.DataFrame, trades: pd.DataFrame, account: str, *,
             out["주별체결금액"] = {f"{k:%Y-%m-%d}": float(v)
                               for k, v in per.dropna().items()}
             out["체결건수"] = int(done.sum())
-            out["미체결건수"] = int((~done).sum())
+            # 초기 몇 주는 체결 파일 날짜가 주문 다음 날이라 주문서와 짝을 못
+            # 짓고 '원장밖 체결' 줄로 따로 들어갔습니다. 그 주문 줄은 실제로는
+            # 체결됐으니 미체결로 세지 않습니다 (2026-12-20: 148건 중 139건).
+            memo = t.get("메모", pd.Series("", index=t.index)).astype(str)
+            out_fill = t[done & memo.str.contains("원장밖")]
+            sell_ = t["구분"].astype(str).str.contains("|".join(SELL_WORDS), na=False)
+            code_ = _code6(t["종목코드"])
+            paired = pd.Series(False, index=t.index)
+            if len(out_fill):
+                of = pd.DataFrame({"c": code_[out_fill.index], "d": out_fill["기준일"],
+                                   "s": sell_[out_fill.index]})
+                for i in t.index[~done]:
+                    m = of[(of["c"] == code_[i]) & (of["s"] == sell_[i])
+                           & (of["d"] > t.at[i, "기준일"])
+                           & (of["d"] <= t.at[i, "기준일"] + pd.Timedelta(days=7))]
+                    paired[i] = len(m) > 0
+            out["미체결건수"] = int((~done & ~paired).sum())
+            out["미체결_짝맞춤"] = int(paired.sum())
     return out
 
 
