@@ -291,6 +291,34 @@ check(abs(float(rn["약정액"]) - 6_064.0) < 1,
       f"ramp 없이 설정하면 즉시 전액 (${float(rn['약정액']):,.0f})")
 check("목표액" not in rn, "목표액 항목이 안 붙음")
 
+# ── nasdaq.com이 응답하지 않아도 미국 일간 실행이 멈추지 않는가 ──────
+# 2026-12-18·19: api.nasdaq.com 시간 초과로 종목 명단 단계(치명)가 실패해
+# 주가 수집까지 통째로 건너뛰었습니다. 받아 둔 명단이 최근이면 그걸로 갑니다.
+print("\n[nasdaq.com 무응답 — 받아 둔 명단으로 계속]")
+import global_ticker  # noqa: E402
+from datetime import date as _date  # noqa: E402
+_tk_old = store.read("global_ticker") if store.exists("global_ticker") else None
+_tk = pd.DataFrame({"Name": ["A Inc", "B Inc", "C Plc"], "Symbol": ["AAA", "BBB", "CCC"],
+                    "Exchange": ["NASDAQ", "NYSE", "NYSE"], "Sector": ["Tech"] * 3,
+                    "Market Cap": [3e9, 2e9, 1e9], "Dividend": [None] * 3,
+                    "country": ["United States", "United States", "United Kingdom"],
+                    "date": pd.Timestamp("2026-12-17")})
+store.write("global_ticker", _tk)
+_st = global_ticker._stored_recent(today=_date(2026, 12, 19))
+check(_st is not None and _st["source"] == "stored" and _st["us_stocks"] == 2
+      and _st["stored_date"] == "2026-12-17",
+      f"이틀 전 명단이 있으면 그걸로 진행 ({_st and _st['source']}, "
+      f"미국 {_st and _st['us_stocks']}종목, {_st and _st['stored_date']})")
+_st = global_ticker._stored_recent(today=_date(2027, 1, 20))
+check(_st is None, "명단이 너무 오래됐으면(14일 넘게) 예전처럼 멈춤")
+import pipeline  # noqa: E402
+_w = pipeline.check_us_ticker({"source": "stored", "stored_date": "2026-12-17",
+                               "stored_age_days": 2, "us_stocks": 5000,
+                               "exchanges_failed": ["NASDAQ"]})
+check(any("받아 둔" in w for w in _w), "실행 결과에 '받아 둔 명단으로 진행' 주의가 남음")
+if _tk_old is not None:
+    store.write("global_ticker", _tk_old)
+
 print()
 if FAIL:
     print(f"실패 {FAIL}건 — 고치기 전에는 미국 주문서를 만들지 마세요.")

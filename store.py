@@ -379,7 +379,14 @@ def init_db(market: str | None = None) -> dict:
     missing = [t for t in wanted if not exists(t)]
 
     out = {"data_dir": str(config.DATA_DIR), "tables": present}
-    if missing:
+    # 운용 상태(원장·보유·자금)는 비공개 레포에만 있어 일간 실행에는 원래
+    # 없습니다. 그걸 '빠진 테이블'로 세면 매일 [주의]가 떠서 진짜 경고가
+    # 묻힙니다 (2026-12-20 점검). 데이터 테이블만 경고하고, 상태는 적어만 둡니다.
+    data_missing = [t for t in missing if t not in STATE_TABLES]
+    state_missing = [t for t in missing if t in STATE_TABLES]
+    if data_missing:
         # 이게 비어 있으면 뒤 단계가 0건으로 돌다가 엉뚱한 곳에서 터집니다.
-        out["missing"] = missing
+        out["missing"] = data_missing
+    if state_missing:
+        out["state_not_here"] = state_missing
     return out

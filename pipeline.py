@@ -126,6 +126,10 @@ def check_us_ticker(stats: dict) -> list:
     if stats.get("source") == "csv":
         warns.append("nasdaq.com API가 막혀 CSV 대체 경로로 수집했습니다 — "
                      "CSV가 오래되면 신규 상장이 빠집니다.")
+    if stats.get("source") == "stored":
+        warns.append(f"nasdaq.com이 응답하지 않아 {stats.get('stored_date')}에 받아 둔 "
+                     f"종목 명단({stats.get('stored_age_days')}일 전)으로 진행했습니다 — "
+                     "주가·모델은 정상 갱신됩니다.")
     return warns
 
 

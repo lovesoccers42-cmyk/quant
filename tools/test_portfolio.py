@@ -1296,22 +1296,29 @@ check(not _sw(_T("2026-12-06"), date(2026, 12, 7)),
       "일요일 → 월요일은 다른 주")
 check(not _sw(None, date(2026, 12, 10)), "주문 기록이 없으면 돈다")
 
-# ── 이익만 더하는 복리 (2026-12-10 결정) ─────────────────────────────
-# 배정 기준 = max(약정액, 계좌 실측, 약정액 + 매매 수익) — 손실이면 안 더함.
-print("\n[이익만 더하는 복리 — 약정액 아래로는 안 줄고 이익만 더한다]")
+# ── 이익만 더하는 복리 (2026-12-10 결정, 12-20: 이익의 50%만) ──────────
+# 배정 기준 = max(약정액, 계좌 실측, 약정액 + 매매 수익 × 50%) — 손실이면 안 더함.
+print("\n[이익만 더하는 복리 — 약정액 아래로는 안 줄고 이익의 절반만 더한다]")
 import config  # noqa: E402
+_share0 = config.COMPOUND_SHARE
+config.COMPOUND_SHARE = 0.5          # 환경변수와 상관없이 결정값으로 점검
 _cap = {"운용기준": 30_000_000.0, "약정액": 30_000_000.0}
 _b, _n = portfolio.compound_base(_cap, 725_834.0)
-check(abs(_b - 30_725_834) < 1e-6 and _n.startswith("약정액 "),
-      f"이익 +725,834 → 배정 기준 30,725,834 ({_b:,.0f} · {_n})")
+check(abs(_b - 30_362_917) < 1e-6 and _n.startswith("약정액 ") and "50%" in _n,
+      f"이익 +725,834의 50% → 배정 기준 30,362,917 ({_b:,.0f} · {_n})")
+config.COMPOUND_SHARE = 1.0
+_b, _ = portfolio.compound_base(_cap, 725_834.0)
+check(abs(_b - 30_725_834) < 1e-6, f"비율 100%면 이익 전부 ({_b:,.0f})")
+config.COMPOUND_SHARE = 0.5
 _b, _n = portfolio.compound_base(_cap, -268_074.0)
 check(_b == 30_000_000 and "손실" in _n,
       f"손실이면 약정액 그대로 ({_b:,.0f} · {_n})")
 _b, _n = portfolio.compound_base(_cap, None)
 check(_b == 30_000_000, f"매매 수익을 못 세면 예전 규칙 ({_b:,.0f})")
-_b, _n = portfolio.compound_base({"운용기준": 31_000_000.0,
+_b, _n = portfolio.compound_base({"운용기준": 30_400_000.0,
                                   "약정액": 30_000_000.0}, 500_000.0)
-check(_b == 31_000_000, f"계좌 실측이 더 크면 실측 그대로 ({_b:,.0f})")
+check(_b == 30_400_000,
+      f"약정액+이익 절반(30,250,000)보다 계좌 실측이 크면 실측 그대로 ({_b:,.0f})")
 _b, _n = portfolio.compound_base({"운용기준": 2_500_000.0, "약정액": 0.0},
                                  500_000.0)
 check(_b == 2_500_000, "약정액이 없으면 건드리지 않음")
@@ -1353,10 +1360,11 @@ check(_qp is not None and abs(_qp["매매수익"] - 22_000) < 1e-6
       f"({_qp and _qp['매매수익']:+,.0f})")
 _b, _n = portfolio.compound_base({"운용기준": 1_000_000.0, "약정액": 1_000_000.0},
                                  _qp["매매수익"] if _qp else None)
-check(abs(_b - 1_022_000) < 1e-6, f"그 이익이 배정 기준에 더해짐 ({_b:,.0f})")
+check(abs(_b - 1_011_000) < 1e-6, f"그 이익의 절반이 배정 기준에 더해짐 ({_b:,.0f})")
 check(portfolio.quant_profit({"key": "nobody", "trades_table": "kor_trades_cq",
                               "holdings_log": "kor_hlog_cq"}) is None,
       "원장에 없는 계좌는 None (예전 규칙으로)")
+config.COMPOUND_SHARE = _share0
 
 shutil.rmtree(TMP, ignore_errors=True)
 

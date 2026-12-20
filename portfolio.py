@@ -1481,25 +1481,30 @@ def quant_profit(prof: dict) -> dict | None:
 def compound_base(cap_info: dict, profit: float | None) -> tuple[float, str]:
     """이익만 더하는 복리 — (배정 기준, 설명).
 
-        배정 기준 = max(운용기준, 약정액 + 매매 수익)   (매매 수익 > 0일 때만)
+        배정 기준 = max(운용기준, 약정액 + 매매 수익 × COMPOUND_SHARE)
+                    (매매 수익 > 0일 때만)
 
     운용기준은 이미 max(약정액, 계좌 실측)입니다. 손실이면 더하지 않아
-    약정액 아래로 줄지 않습니다 (2026-12-10 결정). config.COMPOUND_GAINS가
+    약정액 아래로 줄지 않습니다 (2026-12-10 결정). 이익은 절반만 더합니다
+    (2026-12-20 결정, config.COMPOUND_SHARE=0.5). config.COMPOUND_GAINS가
     꺼져 있거나 매매 수익을 못 셌으면 운용기준 그대로입니다.
     """
     base = float(cap_info.get("운용기준") or 0.0)
     pledged = float(cap_info.get("약정액") or 0.0)
-    if not config.COMPOUND_GAINS or pledged <= 0:
+    share = float(config.COMPOUND_SHARE)
+    if not config.COMPOUND_GAINS or pledged <= 0 or share <= 0:
         return base, ""
     if profit is None:
         return base, "매매 수익을 못 세서 복리 없이"
     if profit <= 0:
         return base, f"매매 수익 {profit:+,.0f} — 손실이라 더하지 않음"
-    grown = pledged + float(profit)
+    add = float(profit) * share
+    grown = pledged + add
     if grown <= base:
-        return base, (f"약정액+매매 수익 {grown:,.0f}보다 계좌 실측이 커서 "
-                      "실측 기준")
-    return grown, f"약정액 {pledged:,.0f} + 매매 수익 {profit:+,.0f}"
+        return base, (f"약정액+매매 수익의 {share:.0%} = {grown:,.0f}보다 계좌 "
+                      "실측이 커서 실측 기준")
+    return grown, (f"약정액 {pledged:,.0f} + 매매 수익 {profit:+,.0f}의 "
+                   f"{share:.0%}({add:,.0f})")
 
 
 def load_capital(table: str = CAPITAL, *, today: date | None = None) -> dict:

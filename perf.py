@@ -510,6 +510,35 @@ def index_benchmark(px: pd.DataFrame, shares: pd.Series, *,
 
 
 # ── 종목별 손익 ─────────────────────────────────────────────────────
+def latest_names(account: str, *tables: pd.DataFrame) -> dict:
+    """종목코드 → **가장 최근** 기록의 종목명 (보유목록·원장 중 날짜가 늦은 쪽).
+
+    상호가 바뀌면 증권사 파일이 먼저 바뀝니다 — 동국제약 → DK센텔리안은
+    12/11 보유목록까지 옛 이름, 12/18부터 새 이름이었습니다 (2026-12-20 실측).
+    예전에는 처음 본 이름을 끝까지 써서 화면에 옛 이름이 남았습니다.
+    """
+    parts = []
+    for df in tables:
+        if df is None or df.empty or "종목명" not in df.columns:
+            continue
+        d = (df[df["계좌"].astype(str) == str(account)]
+             if "계좌" in df.columns else df)
+        if d.empty:
+            continue
+        day = pd.to_datetime(d["기준일"], errors="coerce")
+        if "체결일" in d.columns:
+            day = pd.to_datetime(d["체결일"], errors="coerce").fillna(day)
+        parts.append(pd.DataFrame({"c": _code6(d["종목코드"]).to_numpy(),
+                                   "d": day.to_numpy(),
+                                   "n": d["종목명"].astype(str).str.strip().to_numpy()}))
+    if not parts:
+        return {}
+    x = pd.concat(parts, ignore_index=True)
+    x = x[~x["n"].isin(["", "nan", "None", "<NA>"])]
+    x = x.sort_values("d", kind="stable", na_position="first")
+    return x.groupby("c")["n"].last().to_dict()
+
+
 def _fill_ref_close(t: pd.DataFrame, px: pd.DataFrame | None) -> pd.Series:
     """원장 각 줄의 체결일(없으면 기준일) 종가 — 그날 장이 없으면 그 전 종가."""
     out = pd.Series(np.nan, index=t.index, dtype="float64")
@@ -606,11 +635,7 @@ def position_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame,
             avg = (g["_금액"] / g["_수량"]).to_dict()
 
     last = px.ffill().iloc[-1] if len(px) else pd.Series(dtype="float64")
-    names = {}
-    if not holdings_log.empty and "종목명" in holdings_log.columns:
-        hl = holdings_log[holdings_log["계좌"].astype(str) == str(account)]
-        names = dict(zip(_code6(hl["종목코드"]),
-                         hl["종목명"].astype(str)))
+    names = latest_names(account, holdings_log, trades)
 
     rows = []
     for code, n in qty.items():
@@ -688,10 +713,7 @@ def ledger_pnl(trades: pd.DataFrame, account: str, px: pd.DataFrame, *,
     last = (px.ffill().iloc[-1] if px is not None and len(px)
             else pd.Series(dtype="float64"))
     cb = (cost_basis if cost_basis is not None else pd.Series(dtype="float64"))
-    names = {}
-    for c, n in zip(t["_코드"], t["종목명"].astype(str)):
-        if n and n != "nan":
-            names.setdefault(c, n)
+    names = latest_names(account, trades)
 
     rows = []
     for code, g in t.groupby("_코드", sort=True):
@@ -852,9 +874,6 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                         continue
                     q = v / c0
                 start[r["_c"]] = (float(q), float(v) / float(q))
-            for c, n in zip(hl["_c"], hl.get("종목명", pd.Series(dtype=str)).astype(str)):
-                if n and n != "nan":
-                    names.setdefault(c, n)
     out["시작일"] = s0
 
     # ── 체결 ──
@@ -874,9 +893,6 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
             fills = pd.DataFrame({"c": _code6(t["종목코드"]).to_numpy(),
                                   "d": d.to_numpy(), "q": q[ok].to_numpy(),
                                   "p": p[ok].to_numpy(), "sell": sell[ok].to_numpy()})
-            for c, n in zip(fills["c"], t["종목명"].astype(str)):
-                if n and n != "nan":
-                    names.setdefault(c, n)
             fills = fills.sort_values(["d", "sell"], ascending=[True, False],
                                       kind="stable")
 
@@ -886,6 +902,8 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
             out["오타보정"] += 1
             return ref
         return fp
+
+    names.update(latest_names(account, holdings_log, trades))
 
     rows = []
     for code in sorted(set(start) | set(fills["c"])):

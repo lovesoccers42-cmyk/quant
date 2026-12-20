@@ -115,6 +115,31 @@ def _clean(df: pd.DataFrame, biz_day: str | None = None) -> pd.DataFrame:
     return df[COLUMNS]
 
 
+def _stored_recent(today: date | None = None) -> dict | None:
+    """저장해 둔 가장 최근 명단이 US_TICKER_STALE_DAYS일 안이면 그 통계, 아니면 None."""
+    if not store.exists("global_ticker"):
+        return None
+    last = store.read_sql("select max(date) as d from global_ticker")["d"].iloc[0]
+    if last is None or pd.isna(last):
+        return None
+    last = pd.Timestamp(last)
+    age = (pd.Timestamp(today or date.today()) - last.normalize()).days
+    if age > config.US_TICKER_STALE_DAYS:
+        log.warning("받아 둔 미국 종목 명단이 %d일 전(%s)이라 쓰지 않습니다",
+                    age, last.date())
+        return None
+    df = store.read_sql("""
+        select Exchange, country from global_ticker
+        where date = (select max(date) from global_ticker)""")
+    log.warning("nasdaq.com 응답 없음 — %s에 받아 둔 명단(%d종목)으로 계속합니다",
+                last.date(), len(df))
+    return {"source": "stored", "stored_date": f"{last:%Y-%m-%d}",
+            "stored_age_days": int(age), "rows": int(len(df)),
+            "us_stocks": int((df["country"] == "United States").sum()),
+            "exchanges_failed": list(EXCHANGES),
+            "by_exchange": df["Exchange"].value_counts().to_dict()}
+
+
 def collect(biz_day: str | None = None) -> dict:
     frames, failed = [], []
 
@@ -132,8 +157,17 @@ def collect(biz_day: str | None = None) -> dict:
         df = _from_csv()
         source = "csv"
         if df.empty:
+            # 2026-12-18·19 실측: api.nasdaq.com이 GitHub 서버에 이틀 내리
+            # 응답하지 않아(20초 시간 초과) 미국 일간 실행 전체가 멈췄습니다 —
+            # 주가도 못 받았습니다. 종목 명단은 하루 이틀 사이에 거의 안
+            # 바뀌므로, 최근에 받아 둔 명단이 있으면 그걸로 계속합니다.
+            # 다음 단계들은 global_ticker의 가장 최근 날짜를 읽습니다.
+            kept = _stored_recent()
+            if kept is not None:
+                return kept
             raise RuntimeError(
                 "미국 종목 목록을 받지 못했습니다. nasdaq.com API가 막혔을 수 있습니다. "
+                f"받아 둔 명단도 {config.US_TICKER_STALE_DAYS}일보다 오래됐습니다. "
                 "nasdaq.com 스크리너에서 CSV를 받아 data/ 폴더에 "
                 "nasdaq_screener_NASDAQ.csv 처럼 넣고 다시 실행하세요."
             )
