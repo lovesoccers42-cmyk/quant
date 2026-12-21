@@ -537,6 +537,12 @@ def _account_perf(acct: str, market: str = "kr") -> dict:
         trades, hlog = perf.apply_corp_actions(trades, hlog, _ca)
         px = perf.normalize_prices(px, _ca)
         out.update({"trades": trades, "hlog": hlog})
+    # 보유목록 수량 칸이 평가금액과 여러 주 어긋나면 평가금액 쪽을 따릅니다
+    # (2026-12-21 헥토이노베이션: 14주를 7주로 적음). 평가액 곡선·수익률도 같이.
+    if market == "kr" and hasattr(perf, "fix_holdings_qty"):
+        hlog, _qf = perf.fix_holdings_qty(hlog, px)
+        out.update({"hlog": hlog, "수량칸고침": [f for f in _qf
+                                              if str(f["계좌"]) == str(acct)]})
     pos = perf.positions_timeline(hlog, acct, px)
     value = perf.daily_value(pos, px)
     # 현금흐름을 평가액 곡선과 같은 시계에 올립니다.
@@ -1803,25 +1809,48 @@ def holdings_fix_note(RS: dict, LBL: dict, market: str) -> None:
     사고판 것으로 셉니다(perf.account_pnl). 계산은 이미 맞춰져 있으니 경고가
     아니라 기록입니다. 퀀트 전 종목은 빼고 퀀트 종목만 적습니다.
     """
-    rows = []
+    def _won(x):
+        return f"${x:,.2f}" if market == "us" else f"{x:,.0f}원"
+
+    rows, qrows = [], []
     for a, r in RS.items():
         for f in (r.get("돈") or {}).get("보유맞춤", []) or []:
             if f.get("구분") != "퀀트":
                 continue
+            unit = f.get("단가", f.get("종가"))
             rows.append({"계좌": LBL.get(a, a), "날짜": f"{pd.Timestamp(f['날짜']):%m/%d}",
                          "종목코드": f["종목코드"], "종목명": f["종목명"],
                          "체결 기록대로면": f"{f['원장수량']:,.0f}주",
                          "보유목록": f"{f['보유수량']:,.0f}주",
                          "맞춘 수량": f"{f['차이']:+,.0f}주",
-                         "그날 종가": (f"${f['종가']:,.2f}" if market == "us"
-                                    else f"{f['종가']:,.0f}원")})
-    if not rows:
+                         "단가": _won(unit) if unit is not None else "–",
+                         "근거": f.get("근거", "그날 종가")})
+        # 같은 종목·같은 어긋남은 한 줄로 (헥토이노베이션은 8주 연속이었음)
+        grp: dict = {}
+        for f in r.get("수량칸고침", []) or []:
+            k = (f["종목코드"], f["수량칸"], f["평가금액기준"])
+            grp.setdefault(k, []).append(f)
+        for (c, qn, qv), fs in grp.items():
+            ds = sorted(pd.Timestamp(x["기준일"]) for x in fs)
+            qrows.append({"계좌": LBL.get(a, a), "종목코드": c, "종목명": fs[0]["종목명"],
+                          "기간": f"{ds[0]:%m/%d}~{ds[-1]:%m/%d} ({len(ds)}번)",
+                          "수량 칸": f"{qn:,.0f}주",
+                          "평가금액으로는": f"{qv:,.0f}주"})
+    if not rows and not qrows:
         return
-    with st.expander(f"보유목록에 맞춰 고친 수량 {len(rows)}건 — 계산에 이미 반영됨"):
-        st.caption("체결내역과 보유목록이 다른 곳은 보유목록(증권사 앱과 대조한 수량)을 "
-                   "따르고, 차이만큼은 그날 종가로 사고판 것으로 셉니다. 그래서 "
-                   "틀린 체결 줄이 손익을 만들거나 지우지 않습니다.")
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    n = len(rows) + len(qrows)
+    with st.expander(f"보유목록에 맞춰 고친 수량 {n}건 — 계산에 이미 반영됨"):
+        if qrows:
+            st.caption("보유목록의 **수량 칸**이 평가금액과 여러 주 연달아 안 맞은 곳 — "
+                       "평가금액 ÷ 그날 종가가 매번 딱 떨어지는 주식수를 따랐습니다. "
+                       "다음 보유목록부터 수량 칸도 확인해 주세요.")
+            st.dataframe(pd.DataFrame(qrows), use_container_width=True, hide_index=True)
+        if rows:
+            st.caption("체결내역과 보유목록이 다른 곳은 보유목록(증권사 앱과 대조한 "
+                       "수량)을 따릅니다. 그 사이에 체결이 있었으면 그 체결의 수량이 "
+                       "틀린 것으로 보고 그 체결가로 맞추고, 없었으면 그날 종가로 "
+                       "사고판 것으로 셉니다. 틀린 체결 줄이 손익을 만들거나 지우지 않습니다.")
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def perf_strip() -> None:

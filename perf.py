@@ -630,6 +630,73 @@ def normalize_prices(px: pd.DataFrame, actions: dict | None) -> pd.DataFrame:
     return out
 
 
+QTY_FIX_TOL = 0.01      # 평가금액 ÷ 종가가 정수에서 이만큼 안쪽이면 '딱 맞는다'
+QTY_FIX_RATIO = 1.25    # 수량 칸과 이만큼 넘게 달라야 (주가 몇 % 움직임과 구별)
+QTY_FIX_RUNS = 2        # 같은 어긋남이 이만큼 이상의 보유목록에서 반복돼야
+
+
+def fix_holdings_qty(holdings_log: pd.DataFrame, px: pd.DataFrame | None
+                     ) -> tuple[pd.DataFrame, list]:
+    """보유목록의 **수량 칸**이 평가금액과 안 맞으면 평가금액 쪽을 따릅니다.
+
+    왜 (2026-12-21 실측): 은진 헥토이노베이션은 10/23~12/11 보유목록 8번 모두
+    수량 7주인데 평가금액은 매번 정확히 14주 × 그날 종가였습니다(14주를 사서
+    12/17에 7주를 팔았음). 상수 한양이엔지도 11/28 3주를 더 산 뒤 수량 칸은
+    10주 그대로, 평가금액은 4번 모두 13주였습니다. 수량 칸만 믿으면 처음 산 7주가 사라지고, 12/17에
+    판 7주가 '안 판 것'으로 맞춰져 남은 7주의 원가가 12/20 종가가 됩니다.
+
+    평가금액 ÷ 그날 종가가 (1) 정수 N에 1% 안으로 딱 맞고 (2) 수량 칸과 1.25배
+    넘게 다르고 (3) 같은 (수량, N) 어긋남이 두 번 이상 반복될 때만 고칩니다.
+    한 번뿐인 어긋남은 평가금액 오타일 수 있어 건드리지 않습니다(실측: 상수
+    인피니트헬스케어 10/23 33,560원 = 333,560의 0 하나 빠짐 → 3.1주라 안 고침).
+    주가가 매주 다른데 평가금액 오타가 매번 같은 주식수를 가리킬 수는 없습니다.
+
+    주가는 normalize_prices·apply_corp_actions를 거친 같은 기준이어야 합니다.
+    돌려주는 것: (고친 보유 기록, [{계좌, 종목코드, 종목명, 기준일, 수량칸, 평가금액기준}])
+    """
+    if holdings_log is None or holdings_log.empty or px is None or not len(px) \
+            or "수량" not in holdings_log.columns:
+        return holdings_log, []
+    h = holdings_log.copy()
+    d = pd.to_datetime(h["기준일"], errors="coerce")
+    c = _code6(h["종목코드"])
+    q = pd.to_numeric(h["수량"], errors="coerce")
+    v = pd.to_numeric(h["평가금액"], errors="coerce")
+    ff = px.sort_index().ffill()
+    close = []
+    for d_, c_ in zip(d, c):
+        if c_ not in ff.columns or pd.isna(d_):
+            close.append(np.nan)
+            continue
+        s_ = ff[c_].loc[:d_]
+        close.append(float(s_.iloc[-1]) if len(s_) and pd.notna(s_.iloc[-1]) else np.nan)
+    close = np.asarray(close, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        implied = v.to_numpy(dtype=float) / close
+    n_ = np.round(implied)
+    qa = q.to_numpy(dtype=float, copy=True)      # 고치기 전 값 (보고용)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cand = (np.isfinite(implied) & np.isfinite(qa) & (qa > 0) & (n_ >= 1)
+                & (np.abs(implied - n_) <= QTY_FIX_TOL * n_) & (n_ != qa)
+                & (np.maximum(n_, qa) / np.minimum(n_, qa) >= QTY_FIX_RATIO))
+    if not cand.any():
+        return holdings_log, []
+    acct = h["계좌"].astype(str).to_numpy()
+    key = pd.Series([(a_, c_, q_, m_) if ok else None
+                     for a_, c_, q_, m_, ok in zip(acct, c, qa, n_, cand)], index=h.index)
+    runs = key.dropna().value_counts()
+    keep = key.map(lambda k: k is not None and runs.get(k, 0) >= QTY_FIX_RUNS).astype(bool)
+    if not keep.any():
+        return holdings_log, []
+    h.loc[keep, "수량"] = n_[keep.to_numpy()]
+    fixes = [{"계좌": acct[i], "종목코드": c.iloc[i],
+              "종목명": str(h["종목명"].iloc[i]) if "종목명" in h.columns else "",
+              "기준일": d.iloc[i], "수량칸": float(qa[i]), "평가금액기준": float(n_[i]),
+              "평가금액": float(v.iloc[i]), "종가": float(close[i])}
+             for i in np.flatnonzero(keep.to_numpy())]
+    return h, fixes
+
+
 def _fill_ref_close(t: pd.DataFrame, px: pd.DataFrame | None) -> pd.Series:
     """원장 각 줄의 체결일(없으면 기준일) 종가 — 그날 장이 없으면 그 전 종가."""
     out = pd.Series(np.nan, index=t.index, dtype="float64")
@@ -991,8 +1058,14 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
     # ── 보유목록 = 수량의 기준 (2026-12-20 결정) ──
     # 보유목록은 증권사 앱과 종목마다 맞춰 보고 올리는 파일이라 수량은 이게
     # 가장 정확합니다. 체결내역은 '얼마에'만 알려 줍니다. 원장으로 굴린
-    # 수량이 그날 보유목록과 다르면 차이만큼을 그날 종가로 사고판 것으로
-    # 맞춥니다 — 빠지거나 잘못 들어간 체결 줄이 손익을 지어내지 못합니다.
+    # 수량이 그날 보유목록과 다르면 차이를 맞춥니다 — 빠지거나 잘못 들어간
+    # 체결 줄이 손익을 지어내지 못합니다.
+    # 어느 값으로? 직전 보유목록 뒤에 그 종목 체결이 있었으면 **그 체결의
+    # 수량이 틀린 것**으로 봅니다: 같은 방향이면 그 체결가로 더 사고/판 것,
+    # 반대 방향이면 그 체결을 그만큼 되돌립니다(가짜 매수·매도의 손익 0).
+    # 체결이 없었으면 그날 종가로 사고판 것으로 셉니다.
+    # (2026-12-21: 헥토이노베이션은 14주를 샀는데 체결 줄이 7주 — 나머지
+    #  7주도 10/23 체결가 12,870원에 산 것으로 맞춥니다.)
     # (실측: 은진 헥토이노베이션 '매도 7주' 체결 뒤에도 보유 7주,
     #  상수 한양이엔지 '매수 3주' 체결인데 보유는 계속 10주.)
     snaps: dict[pd.Timestamp, dict[str, float]] = {}
@@ -1079,6 +1152,7 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                     cost = c_e * qty
 
         unk_q = unk_amt = 0.0
+        lastfill = None      # 직전 보유목록 뒤 마지막 체결 {sell, fp, n, avg}
         # 같은 날은 체결 먼저, 그다음 보유목록 (보유목록은 그날 거래 뒤 모습)
         events = [(pd.Timestamp(f["d"]), 0, f) for _, f in after.iterrows()]
         events += [(d_, 1, qd.get(code, 0.0)) for d_, qd in snaps.items()]
@@ -1092,24 +1166,57 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                 if not np.isfinite(target):
                     continue                             # 수량 칸이 없던 날
                 gap = target - qty
+                lf, lastfill = lastfill, None
                 if abs(gap) < 1e-6:
                     continue
                 px_d = _close(code, day)
-                if not px_d:
+                if lf is None and not px_d:
                     continue
-                if gap > 0:
-                    cost += gap * px_d
-                else:
-                    n_ = -gap
-                    avg = cost / qty if qty > 0 else px_d
-                    acc[side]["실현"] += (px_d - avg) * n_
-                    acc[side]["매도"] += px_d * n_
-                    cost -= avg * n_
+                q_before, rest, how, unit = qty, gap, "그날 종가", px_d
+                if lf is not None:
+                    unit, how = lf["fp"], "체결 수량 정정"
+                    if not lf["sell"] and rest > 0:          # 더 샀음
+                        cost += rest * lf["fp"]
+                        qty += rest
+                        rest = 0.0
+                    elif not lf["sell"]:                     # 덜 샀음 → 그 매수 되돌림
+                        u = min(-rest, lf["n"], qty)
+                        cost -= u * lf["fp"]
+                        qty -= u
+                        rest += u
+                    elif rest < 0:                           # 더 팔았음
+                        u = min(-rest, qty)
+                        avg = cost / qty if qty > 0 else lf["fp"]
+                        acc[side]["실현"] += (lf["fp"] - avg) * u
+                        acc[side]["매도"] += lf["fp"] * u
+                        cost -= avg * u
+                        qty -= u
+                        rest += u
+                    else:                                    # 덜 팔았음 → 그 매도 되돌림
+                        u = min(rest, lf["n"])
+                        acc[side]["실현"] -= (lf["fp"] - lf["avg"]) * u
+                        acc[side]["매도"] -= lf["fp"] * u
+                        cost += lf["avg"] * u
+                        qty += u
+                        rest -= u
+                if abs(rest) > 1e-9:                         # 남은 차이는 그날 종가로
+                    if not px_d:
+                        continue
+                    if rest > 0:
+                        cost += rest * px_d
+                    else:
+                        n_ = -rest
+                        avg = cost / qty if qty > 0 else px_d
+                        acc[side]["실현"] += (px_d - avg) * n_
+                        acc[side]["매도"] += px_d * n_
+                        cost -= avg * n_
+                    if how != "그날 종가":
+                        how = "체결 수량 정정 + 그날 종가"
                 acc[side]["거래"] = True
                 out["보유맞춤"].append({"종목코드": code, "종목명": names.get(code, ""),
                                      "구분": side, "날짜": day,
-                                     "원장수량": qty, "보유수량": target,
-                                     "차이": gap, "종가": px_d})
+                                     "원장수량": q_before, "보유수량": target,
+                                     "차이": gap, "단가": unit, "근거": how})
                 qty = target
                 if qty < 1e-9:
                     qty, cost = 0.0, 0.0
@@ -1125,6 +1232,7 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                     acc[side]["거래"] = True
                     cost -= avg * avail
                     qty -= avail
+                    lastfill = {"sell": True, "fp": fp, "n": avail, "avg": avg}
                 if n_ - avail > 1e-9:
                     unk_q += n_ - avail
                     unk_amt += fp * (n_ - avail)
@@ -1133,6 +1241,7 @@ def account_pnl(trades: pd.DataFrame, holdings_log: pd.DataFrame, account: str,
                 qty += n_
                 cost += fp * n_
                 acc[side]["거래"] = True
+                lastfill = {"sell": False, "fp": fp, "n": n_, "avg": np.nan}
             if qty < 1e-9:
                 qty, cost = 0.0, 0.0
         if side == "기존" and e is not None:

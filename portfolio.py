@@ -1480,6 +1480,8 @@ def quant_profit(prof: dict) -> dict | None:
         _ca = getattr(config, "KOR_CORP_ACTIONS", {})
         trades, hlog = perf.apply_corp_actions(trades, hlog, _ca)
         px = perf.normalize_prices(px, _ca)
+    if not us and hasattr(perf, "fix_holdings_qty"):   # 수량 칸 오기 — 대시보드와 같게
+        hlog, _ = perf.fix_holdings_qty(hlog, px)
     m = perf.account_pnl(trades, hlog, acct, px)
     q = m["퀀트"]
     if not q["종목수"]:
