@@ -42,6 +42,7 @@ import config
 import factor_core as fc
 import factor_kor
 import http_util
+import market_days
 import portfolio
 import store
 
@@ -198,6 +199,9 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
     with pd.ExcelWriter(xlsx, engine="openpyxl") as xw:
         meta = pd.DataFrame([
             {"항목": "기준일", "값": f"{date.today():%Y-%m-%d}"},
+            # 그 주 마지막 거래일에 체결합니다 — 금요일이 쉬면 목요일
+            # (market_days.py, 2026-12-24 결정: 주를 넘기지 않음).
+            {"항목": "체결일", "값": market_days.trade_note()},
             {"항목": "계좌", "값": f"{prof['라벨']} ({prof['key']})"},
             {"항목": "설정", "값": _setting_text(prof)},
             # 주문서가 어느 날 종가로 계산됐는지 — 수량과 순위가 모두 이
@@ -305,6 +309,7 @@ def main(tranches: int = 4, profile: str | None = None) -> int:
 
     print("\n" + "=" * 60)
     print(f"  한국장 주간 주문서 · {prof['라벨']} · {date.today():%Y-%m-%d}")
+    print(f"  체결일: {market_days.trade_note()}")
     print("=" * 60)
     if r["첫실행"] and r["이번등분"] is not None:
         print(f"  첫 실행(분할 진입) — {tranches}등분 중 {r['이번등분']}번 등분 "

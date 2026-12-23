@@ -8,6 +8,13 @@ name: 주간 주문서 (한국)
 #   금요일 낮    주문서대로 체결
 #   금요일 저녁  manage.yml이 inbox의 CSV로 데이터를 갱신
 #
+# 휴장 주 (2026-12-24 결정 — 주를 넘기지 않고 그 주 마지막 거래일에 체결):
+#   금요일 휴장  → 수요일 저녁 주문서, 목요일 체결
+#   목·금 휴장   → 화요일 저녁 주문서, 수요일 체결
+# 그래서 예약은 평일마다 깨어나고, 맨 앞 'gate' 작업이 market_days.py로
+# 오늘이 주문서 날인지 봅니다. 아니면 그 자리에서 끝납니다(몇 초).
+# 손으로 실행하면 요일과 상관없이 만듭니다. 휴장일은 config.KRX_HOLIDAYS.
+#
 # 왜 목요일인가: GitHub가 예약 실행을 6~9시간씩 미뤄서(실측) 지정 시각에
 # 돌지 않습니다. 목요일 장 마감 뒤로 걸어 두면 늦어도 금요일 새벽에는 끝나
 # 금요일 낮에 거래할 수 있습니다. 백테스트는 주 1회(W-FRI) 리밸런싱이고,
@@ -18,8 +25,8 @@ name: 주간 주문서 (한국)
 
 on:
   schedule:
-    # 06:40 UTC = 15:40 KST, 목요일 (장 마감 15:30 직후)
-    - cron: "40 6 * * 4"
+    # 06:40 UTC = 15:40 KST, 평일 (장 마감 15:30 직후) — 주문서 날만 진행
+    - cron: "40 6 * * 1-5"
   workflow_dispatch:
     inputs:
       ticker_limit:
@@ -55,7 +62,20 @@ permissions:
   contents: write
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.day.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 오늘이 주문서 날인지 (그 주 마지막 거래일 전날 장 마감 뒤)
+        id: day
+        run: python3 market_days.py --gate
+
   weekly:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -160,6 +180,7 @@ jobs:
           python tools/test_dashboard.py
           python tools/test_ttm.py
           python tools/test_redaction.py
+          python tools/test_market_days.py
 
       - name: 최신 주가 받기 (일간 실행과의 순서에 의존하지 않도록)
         continue-on-error: true
